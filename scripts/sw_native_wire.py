@@ -50,6 +50,16 @@ class Target(Strict):
 class BuildInput(Target):
     spec_path: str = Field(min_length=1)
     dry_run: bool = True
+    # 未给出时按元素数估算：每个扫描/拉伸 20 s + 60 s，不少于 240 s（加载了 CAM 等插件时单个扫描可达 10–13 s）。
+    timeout_seconds: int | None = Field(default=None, ge=30, le=3600)
+
+
+def build_timeout_seconds(spec, requested=None):
+    """@brief 原生构建子进程的超时：显式值优先，否则 max(240, 60 + 20 × 元素数)，上限 3600 s。"""
+    if requested is not None:
+        return int(requested)
+    count = len(spec.sweeps) + len(spec.boxes)
+    return min(3600, max(240, 60 + 20 * count))
 
 class ImportInput(Target):
     step_path: str = Field(min_length=1)
@@ -88,7 +98,7 @@ class DeleteInput(Target):
     feature_name: str = Field(default='ReviewedBodyExclusion',pattern=r'^[A-Za-z][A-Za-z0-9_]*$')
 
 
-def invoke_native(sw, target, action, **values):
+def invoke_native(sw, target, action, timeout_seconds=240, **values):
     """仅由 MCP 在持锁期间调用；不提供任意代码或方法执行。"""
     from scripts.sw_connect import get_com_member as get
     from scripts.cad_installation import discover_installation
@@ -103,17 +113,17 @@ def invoke_native(sw, target, action, **values):
     payload=dict(process_id=int(get(sw,'GetProcessID')),source=str(expected),action=action,**values)
     request=json.dumps(payload,ensure_ascii=False,allow_nan=False)
     if len(request.encode('utf-8'))>MAX_NATIVE_REQUEST_BYTES: raise ValueError('Native request exceeds 1 MiB')
-    proc=subprocess.run(['powershell.exe','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',str(Path(__file__).with_suffix('.ps1')),'-InteropRoot',str(interop)],input=request,capture_output=True,encoding='utf-8',errors='replace',timeout=240,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+    proc=subprocess.run(['powershell.exe','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',str(Path(__file__).with_suffix('.ps1')),'-InteropRoot',str(interop)],input=request,capture_output=True,encoding='utf-8',errors='replace',timeout=int(timeout_seconds),creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
     if proc.returncode: raise RuntimeError(proc.stderr.strip() or proc.stdout.strip())
     return json.loads(proc.stdout.lstrip('\ufeff'))
 
 
 def register_tools(mcp, connect, run_locked, response_enum):
     """注册固定操作集，沿用宿主进程绑定与操作锁。"""
-    def run(params,action,**values):
+    def run(params,action,timeout_seconds=240,**values):
         def op():
             sw,_=connect(wait_seconds=1)
-            return invoke_native(sw,params.expected_document_path,action,**values)
+            return invoke_native(sw,params.expected_document_path,action,timeout_seconds=timeout_seconds,**values)
         return run_locked(op,response_enum(params.response_format))
 
     @mcp.tool(name='solidworks_inspect_native_geometry',annotations={'readOnlyHint':True,'destructiveHint':False})
@@ -127,7 +137,7 @@ def register_tools(mcp, connect, run_locked, response_enum):
         path=Path(params.spec_path)
         if not path.is_absolute(): raise ValueError('Absolute spec path required')
         spec=BuildSpec.model_validate_json(path.read_text(encoding='utf-8-sig'))
-        return run(params,'build',dry_run=params.dry_run,spec=spec.model_dump())
+        return run(params,'build',timeout_seconds=build_timeout_seconds(spec,params.timeout_seconds),dry_run=params.dry_run,spec=spec.model_dump())
 
     @mcp.tool(name='solidworks_import_step_part',annotations={'readOnlyHint':False,'destructiveHint':False})
     def import_step(params:ImportInput)->str:
