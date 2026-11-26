@@ -15,9 +15,10 @@ def whoami() -> str:
 
 
 @mcp.tool()
-def solidworks_connect(process_id: int | None = None, launch_new_instance: bool = False,
-                       launch_mode: str = "com", startup_receipt_path: str | None = None) -> str:
-    pid = process_id if process_id is not None else 4242
+def solidworks_connect(params: dict | None = None) -> str:
+    """Как у настоящего сервера: один аргумент params."""
+    p = params or {}
+    pid = p.get("process_id") or 4242
     return json.dumps({"status": "ok", "process_id": pid})
 
 

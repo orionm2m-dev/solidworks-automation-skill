@@ -165,6 +165,10 @@ def check_arguments(name: str, arguments: dict, roots: list[str], owner_of, clie
         if owner is not None and owner != client:
             raise GuardError("GATEWAY_PROCESS_OWNED_BY_OTHER_CLIENT",
                              f"SOLIDWORKS process {pid} belongs to another client of this node")
+        if owner is None:
+            raise GuardError("GATEWAY_PROCESS_NOT_LEASED",
+                             f"SOLIDWORKS process {pid} was not started through this node by this client; start your own "
+                             "with solidworks_connect(launch_new_instance=true, launch_mode='executable', startup_receipt_path=...)")
     params = tool_params(arguments)
     if name == "solidworks_connect" and not params.get("launch_new_instance") and params.get("process_id") is None:
         raise GuardError("GATEWAY_CONNECT_REQUIRES_TARGET",
@@ -178,11 +182,61 @@ def check_arguments(name: str, arguments: dict, roots: list[str], owner_of, clie
 
 # ---------------------------------------------------------------- leases
 
-class Leases:
-    """@brief SOLIDWORKS process → owning client, learnt from connect results; one owner per process."""
+def process_create_time(pid: int) -> float | None:
+    """@brief Creation time of a live process (Windows), None if it is gone or unreadable."""
+    if os.name != "nt":
+        return None
+    import ctypes
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    handle = kernel.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return None
+    try:
+        code = wintypes.DWORD()
+        if not kernel.GetExitCodeProcess(handle, ctypes.byref(code)) or code.value != 259:  # STILL_ACTIVE
+            return None
+        times = [wintypes.FILETIME() for _ in range(4)]
+        if not kernel.GetProcessTimes(handle, *[ctypes.byref(t) for t in times]):
+            return None
+        value = (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+        return value / 1e7 - 11644473600.0
+    finally:
+        kernel.CloseHandle(handle)
 
-    def __init__(self):
+
+class Leases:
+    """@brief SOLIDWORKS process → owning client, learnt from connect results; one owner per process.
+
+    Saved to a JSON file with the process creation time, so a gateway restart keeps the owners and a reused PID
+    (another process with the same number) is not handed to the old owner.
+    """
+
+    def __init__(self, path: str | None = None, create_time=process_create_time):
         self._owner: dict[int, str] = {}
+        self._created: dict[int, float | None] = {}
+        self._path = path
+        self._create_time = create_time
+        if path and os.path.exists(path):
+            try:
+                rows = json.loads(Path(path).read_text(encoding="utf-8"))
+            except ValueError:
+                rows = []
+            for row in rows:
+                pid, client, created = int(row["pid"]), str(row["client"]), row.get("create_time")
+                now = self._create_time(pid)
+                if now is not None and created is not None and abs(now - float(created)) < 1.0:
+                    self._owner[pid], self._created[pid] = client, float(created)
+            self._save()
+
+    def _save(self) -> None:
+        if not self._path:
+            return
+        rows = [{"pid": p, "client": c, "create_time": self._created.get(p)} for p, c in self._owner.items()]
+        tmp = self._path + ".tmp"
+        Path(tmp).write_text(json.dumps(rows), encoding="utf-8")
+        os.replace(tmp, self._path)
 
     def owner_of(self, pid: int) -> str | None:
         return self._owner.get(pid)
@@ -194,10 +248,15 @@ class Leases:
         for other, name in list(self._owner.items()):
             if name == client and other != pid:
                 del self._owner[other]
+                self._created.pop(other, None)
         self._owner[pid] = client
+        self._created[pid] = self._create_time(pid)
+        self._save()
 
     def release(self, pid: int) -> None:
         self._owner.pop(pid, None)
+        self._created.pop(pid, None)
+        self._save()
 
     def of_client(self, client: str) -> int | None:
         return next((pid for pid, name in self._owner.items() if name == client), None)
@@ -283,7 +342,8 @@ class Child:
 class Gateway:
     def __init__(self, config: GatewayConfig):
         self.config = config
-        self.leases = Leases()
+        os.makedirs(config.workspace_root, exist_ok=True)
+        self.leases = Leases(os.path.join(config.workspace_root, "leases.json"))
         self.children: dict[str, Child] = {}
         self.tools_cache: list[types.Tool] | None = None
         self._tg: anyio.abc.TaskGroup | None = None

@@ -47,7 +47,7 @@ def test_path_roots_and_dotdot_escape():
 
 def test_check_arguments_paths_pids_and_launch():
     roots = ["C:\\work\\alice"]
-    owner = {111: "bob"}.get
+    owner = {111: "bob", 222: "alice"}.get
     g.check_arguments("solidworks_open_document", {"path": "C:\\work\\alice\\p.SLDPRT"}, roots, owner, "alice")
     with pytest.raises(g.GuardError) as e:
         g.check_arguments("solidworks_open_document", {"path": "C:\\Users\\x\\p.SLDPRT"}, roots, owner, "alice")
@@ -67,6 +67,9 @@ def test_check_arguments_paths_pids_and_launch():
     g.check_arguments("solidworks_connect", {"launch_new_instance": True, "launch_mode": "executable",
                                              "startup_receipt_path": "C:\\work\\alice\\r.json"}, roots, owner, "alice")
     g.check_arguments("solidworks_connect", {"process_id": 222}, roots, owner, "alice")
+    with pytest.raises(g.GuardError) as e:  # процесс, который шлюз этому клиенту не выдавал
+        g.check_arguments("solidworks_connect", {"params": {"process_id": 333}}, roots, owner, "alice")
+    assert e.value.code == "GATEWAY_PROCESS_NOT_LEASED"
     # Как приходят реальные вызовы сервера: всё внутри params.
     with pytest.raises(g.GuardError) as e:
         g.check_arguments("solidworks_connect", {"params": {"launch_new_instance": True, "launch_mode": "com"}}, roots, owner, "alice")
@@ -80,8 +83,22 @@ def test_check_arguments_paths_pids_and_launch():
     g.check_arguments("solidworks_connect", {"params": {"process_id": 222}}, roots, owner, "alice")
 
 
+def test_leases_survive_restart_but_not_pid_reuse(tmp_path):
+    path = str(tmp_path / "leases.json")
+    alive = {10: 1000.0, 20: 2000.0}
+    leases = g.Leases(path, create_time=lambda pid: alive.get(pid))
+    leases.claim(10, "alice")
+    leases.claim(20, "bob")
+    again = g.Leases(path, create_time=lambda pid: alive.get(pid))
+    assert again.owner_of(10) == "alice" and again.owner_of(20) == "bob"
+    alive[20] = 2500.0  # процесс 20 завершился, номер выдан другому процессу
+    alive.pop(10)        # процесс 10 завершился
+    third = g.Leases(path, create_time=lambda pid: alive.get(pid))
+    assert third.owner_of(10) is None and third.owner_of(20) is None
+
+
 def test_leases_one_owner_per_process_and_rebinding():
-    leases = g.Leases()
+    leases = g.Leases(create_time=lambda pid: 1.0)
     leases.claim(10, "alice")
     with pytest.raises(g.GuardError):
         leases.claim(10, "bob")
@@ -159,14 +176,16 @@ async def _session_calls(url, token, calls):
 @pytest.mark.skipif(not WIN, reason="workspace paths are Windows paths")
 def test_two_clients_are_isolated_over_http(running_gateway):
     gw, url = running_gateway
-    a = asyncio.run(_session_calls(url, "tok-a", [("whoami", {}), ("solidworks_connect", {"process_id": 111})]))
+    launch = {"params": {"launch_new_instance": True, "launch_mode": "executable",
+                         "startup_receipt_path": str(Path(gw.config.workspace_root, "alice", "r.json"))}}
+    a = asyncio.run(_session_calls(url, "tok-a", [("whoami", {}), ("solidworks_connect", launch)]))
     tools = a[0]
     assert {"whoami", "node_status", "workspace_upload"} <= set(tools)
     assert a[1][1]["client"] == "alice" and a[1][1]["workspace"].endswith("alice")
-    assert a[2][1]["node"] and gw.leases.owner_of(111) == "alice"
+    assert a[2][1]["node"] and gw.leases.owner_of(4242) == "alice"
     b = asyncio.run(_session_calls(url, "tok-b", [
         ("whoami", {}),
-        ("solidworks_connect", {"process_id": 111}),
+        ("solidworks_connect", {"params": {"process_id": 4242}}),
         ("read_file", {"path": "C:\\Windows\\win.ini"}),
         ("node_status", {}),
     ]))
