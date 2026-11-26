@@ -1,4 +1,4 @@
-"""Общий HTTP-шлюз MCP SolidWorks: клиенты по токенам, изоляция, проверки путей и процессов, обмен файлами."""
+"""Shared HTTP gateway: clients by token, isolation, path and process guards, file exchange."""
 import asyncio
 import base64
 import json
@@ -67,10 +67,10 @@ def test_check_arguments_paths_pids_and_launch():
     g.check_arguments("solidworks_connect", {"launch_new_instance": True, "launch_mode": "executable",
                                              "startup_receipt_path": "C:\\work\\alice\\r.json"}, roots, owner, "alice")
     g.check_arguments("solidworks_connect", {"process_id": 222}, roots, owner, "alice")
-    with pytest.raises(g.GuardError) as e:  # процесс, который шлюз этому клиенту не выдавал
+    with pytest.raises(g.GuardError) as e:  # a process the gateway never handed to this client
         g.check_arguments("solidworks_connect", {"params": {"process_id": 333}}, roots, owner, "alice")
     assert e.value.code == "GATEWAY_PROCESS_NOT_LEASED"
-    # Как приходят реальные вызовы сервера: всё внутри params.
+    # Real server calls arrive this way: everything inside params.
     with pytest.raises(g.GuardError) as e:
         g.check_arguments("solidworks_connect", {"params": {"launch_new_instance": True, "launch_mode": "com"}}, roots, owner, "alice")
     assert e.value.code == "GATEWAY_LAUNCH_REQUIRES_RECEIPT"
@@ -91,8 +91,8 @@ def test_leases_survive_restart_but_not_pid_reuse(tmp_path):
     leases.claim(20, "bob")
     again = g.Leases(path, create_time=lambda pid: alive.get(pid))
     assert again.owner_of(10) == "alice" and again.owner_of(20) == "bob"
-    alive[20] = 2500.0  # процесс 20 завершился, номер выдан другому процессу
-    alive.pop(10)        # процесс 10 завершился
+    alive[20] = 2500.0  # process 20 ended, its number went to another process
+    alive.pop(10)        # process 10 ended
     third = g.Leases(path, create_time=lambda pid: alive.get(pid))
     assert third.owner_of(10) is None and third.owner_of(20) is None
 
@@ -170,6 +170,16 @@ def test_config_load_validates_clients(tmp_path):
             g.GatewayConfig.load(path)
 
 
+def test_leases_drop_ended_processes():
+    alive = {10: 1000.0, 20: 2000.0}
+    leases = g.Leases(create_time=lambda pid: alive.get(pid))
+    leases.claim(10, "alice")
+    leases.claim(20, "bob")
+    alive.pop(10)        # SOLIDWORKS of alice crashed
+    alive[20] = 2600.0   # bob's PID now belongs to another process
+    assert leases.snapshot() == {} and leases.of_client("alice") is None
+
+
 def test_safe_relative_names():
     assert g._safe_relative("a/b.step") == "a\\b.step"
     for bad in ("..\\x", "a\\..\\b", "C:\\x", "\\\\s\\x"):
@@ -207,14 +217,16 @@ def _free_port():
 def running_gateway(tmp_path):
     import uvicorn
     gw = g.Gateway(config(tmp_path))
+    gw.leases._create_time = lambda pid: 1.0  # the fake child reports PID 4242: treat it as a live process
     port = _free_port()
     server = uvicorn.Server(uvicorn.Config(g.build_app(gw), host="127.0.0.1", port=port, log_level="warning"))
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
-    for _ in range(100):
+    for _ in range(300):
         if server.started:
             break
         time.sleep(0.1)
+    assert server.started, "gateway did not start in 30 s"
     yield gw, f"http://127.0.0.1:{port}/mcp/"
     server.should_exit = True
     thread.join(timeout=20)
@@ -257,6 +269,11 @@ def test_two_clients_are_isolated_over_http(running_gateway):
     assert b[4][1]["client"] == "bob" and b[4][1]["your_process_id"] is None
     again = asyncio.run(_session_calls(url, "tok-a", [("whoami", {})]))
     assert again[1][1]["child_pid"] == a[1][1]["child_pid"]  # reconnect reuses alice's server process
+    gw.children["alice"].stop()  # idle stop or gateway restart: alice's server process is gone
+    time.sleep(1)
+    after = asyncio.run(_session_calls(url, "tok-a", [("whoami", {}), ("node_status", {})]))
+    assert after[1][1]["child_pid"] != a[1][1]["child_pid"]
+    assert after[2][1]["your_process_id"] == 4242 and after[2][1]["your_server_rebound"] == {"process_id": 4242, "ok": True}
 
 
 @pytest.mark.skipif(not WIN, reason="workspace paths are Windows paths")

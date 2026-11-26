@@ -1,4 +1,4 @@
-"""Поддельный дочерний сервер для тестов шлюза: показывает своё окружение и имитирует solidworks_connect."""
+"""Fake child server for the gateway tests: reports its environment and imitates solidworks_connect."""
 import json
 import os
 
@@ -16,7 +16,7 @@ def whoami() -> str:
 
 @mcp.tool()
 def solidworks_connect(params: dict | None = None) -> str:
-    """Как у настоящего сервера: один аргумент params."""
+    """Like the real server: one argument named params."""
     p = params or {}
     pid = p.get("process_id") or 4242
     return json.dumps({"status": "ok", "process_id": pid})

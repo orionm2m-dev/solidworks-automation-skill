@@ -282,6 +282,19 @@ class Leases:
     def owner_of(self, pid: int) -> str | None:
         return self._owner.get(pid)
 
+    def prune(self) -> None:
+        """@brief Drop processes that ended without solidworks_exit (crash, closed by hand) or whose PID was reused."""
+        gone = []
+        for pid in self._owner:
+            now, created = self._create_time(pid), self._created.get(pid)
+            if now is None or (created is not None and abs(now - created) >= 1.0):
+                gone.append(pid)
+        for pid in gone:
+            self._owner.pop(pid, None)
+            self._created.pop(pid, None)
+        if gone:
+            self._save()
+
     def claim(self, pid: int, client: str) -> None:
         owner = self._owner.get(pid)
         if owner is not None and owner != client:
@@ -300,9 +313,11 @@ class Leases:
         self._save()
 
     def of_client(self, client: str) -> int | None:
+        self.prune()
         return next((pid for pid, name in self._owner.items() if name == client), None)
 
     def snapshot(self) -> dict[int, str]:
+        self.prune()
         return dict(self._owner)
 
 
@@ -351,6 +366,8 @@ class Child:
         self.last_used = time.monotonic()
         self.started = time.time()
         self.error: str | None = None
+        self.rebind_checked = False
+        self.rebind: dict | None = None
         self._ready = anyio.Event()
         self._stop = anyio.Event()
         self.done = anyio.Event()
@@ -484,6 +501,8 @@ class Gateway:
             child = await self.child(client)
             session = await child.ready()
             async with child.lock:
+                if not child.rebind_checked:
+                    await self._rebind(client, child, session, name)
                 child.last_used = time.monotonic()
                 result = await session.call_tool(name, arguments)
                 child.last_used = time.monotonic()
@@ -503,6 +522,20 @@ class Gateway:
             self.leases.release(exited)
         return _annotate(result, self.node_name(), client.name)
 
+    async def _rebind(self, client: ClientConfig, child: Child, session: ClientSession, name: str) -> None:
+        """@brief A new server process of a client that still owns a SOLIDWORKS process (gateway restart, idle stop)
+        attaches to it before the first call, so the client continues where it was."""
+        child.rebind_checked = True
+        pid = self.leases.of_client(client.name)
+        if pid is None or name == "solidworks_connect":
+            return
+        try:
+            result = await session.call_tool("solidworks_connect", {"params": {"process_id": pid}})
+            ok = not result.isError and bound_pid_from_result(result) == pid
+            child.rebind = {"process_id": pid, "ok": ok}
+        except Exception as exc:  # noqa: BLE001 - the forwarded call reports the binding state itself
+            child.rebind = {"process_id": pid, "ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
     # -- gateway tools
     def node_name(self) -> str:
         return socket.gethostname()
@@ -513,6 +546,7 @@ class Gateway:
             return {"status": "ok", "node": self.node_name(), "platform": platform.platform(), "release": self.config.release,
                     "client": client.name, "workspace": workspace, "uptime_seconds": round(time.time() - self.started),
                     "your_process_id": self.leases.of_client(client.name),
+                    "your_server_rebound": (self.children[client.name].rebind if client.name in self.children else None),
                     "solidworks_processes": solidworks_processes(self.leases.snapshot(), client.name),
                     "active_clients": sorted(n for n, c in self.children.items() if not c.done.is_set()),
                     "max_solidworks": self.config.max_solidworks or None, "clients_error": self.clients_error}

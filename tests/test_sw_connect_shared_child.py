@@ -1,4 +1,4 @@
-"""Дочерний процесс общего шлюза: без привязки к SolidWorks нельзя прицепиться к любому запущенному экземпляру."""
+"""Child of the shared gateway: without a bound process it never attaches to whatever SOLIDWORKS is running."""
 import pytest
 
 from scripts import sw_connect
