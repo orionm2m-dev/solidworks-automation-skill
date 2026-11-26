@@ -112,11 +112,12 @@ def run_regression(output_dir: Path, visible: bool = True, wait_seconds: int = 1
     if hole_selection_count != 0:
         raise RuntimeError(f"切除前选择集应为空，实际为 {hole_selection_count}")
 
+    # 只换方向，不用 Flip（Flip=True 是切除轮廓外侧）。
     cut_feature = extrude_cut(model, hole_sketch, 0, direction=True, flip=False)
     if cut_feature is None:
-        cut_feature = extrude_cut(model, hole_sketch, 0, direction=True, flip=True)
+        cut_feature = extrude_cut(model, hole_sketch, 0, direction=False, flip=False)
     if cut_feature is None:
-        raise RuntimeError("FeatureCut4 returned None for both flip directions")
+        raise RuntimeError("FeatureCut4 returned None for both directions")
     result["steps"].append({
         "name": "hole_cut",
         "feature": _feature_name(cut_feature),

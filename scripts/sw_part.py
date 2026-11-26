@@ -916,6 +916,23 @@ def extrude_cut(model, sketch_name, depth, direction=False, flip=False, start_of
     )
 
 
+def extrude_cut_either_direction(model, sketch_name, depth, start_offset=0.0):
+    """
+    切除拉伸：默认方向失败（草图平面这一侧没有材料）时，改为反方向再试一次。
+
+    只改 Dir，绝不改 Flip——Flip=True 是“切除轮廓外侧”，会把轮廓以外的材料全部切掉。
+
+    返回:
+        (feature, reversed)：reversed 为 True 表示第二次（反方向）成功。
+    """
+    start = {"start_offset": start_offset} if start_offset else {}
+    feature = extrude_cut(model, sketch_name, depth, **start)
+    if feature is not None:
+        return feature, False
+    feature = extrude_cut(model, sketch_name, depth, direction=True, **start)
+    return feature, feature is not None
+
+
 def extrude_cut_midplane(model, sketch_name, total_depth):
     """
     中面切除（两侧对称切除）

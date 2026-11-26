@@ -7224,14 +7224,16 @@ def solidworks_sketch_and_extrude(params: SolidWorksSketchOnPlaneInput) -> str:
 
         # 仅在非默认时传入可选参数，保持旧调用形式不变。
         start = {"start_offset": mm(params.start_offset_mm)} if params.start_offset_mm else {}
+        cut_reversed = False
         # Check cut first: midplane used to shadow cut and silently build a boss.
         if params.cut and params.midplane:
             feature = extrude_cut_midplane(model, sketch_ref, mm(params.depth_mm))
         elif params.cut:
-            feature = extrude_cut(model, sketch_ref, mm(params.depth_mm), **start)
-            if feature is None:
-                # Empty side of the sketch plane: retry flipped, as solidworks_sketch_selection_regression does.
-                feature = extrude_cut(model, sketch_ref, mm(params.depth_mm), flip=True, **start)
+            # Empty side of the sketch plane: retry in the opposite direction. Never flip:
+            # FeatureCut4 Flip=True cuts everything OUTSIDE the profile.
+            from scripts.sw_part import extrude_cut_either_direction
+            feature, cut_reversed = extrude_cut_either_direction(
+                model, sketch_ref, mm(params.depth_mm), mm(params.start_offset_mm) if params.start_offset_mm else 0.0)
         elif params.midplane:
             feature = extrude_midplane(model, sketch_ref, mm(params.depth_mm))
         else:
@@ -7261,6 +7263,7 @@ def solidworks_sketch_and_extrude(params: SolidWorksSketchOnPlaneInput) -> str:
             "sketch_name": str(sketch_ref),
             "depth_mm": params.depth_mm,
             "operation": ("cut" if params.cut else "boss") + (" midplane" if params.midplane else ""),
+            **({"cut_direction_reversed": True} if params.cut and not params.midplane and cut_reversed else {}),
             "document": _model_summary(model),
         }
         if params.start_offset_mm:

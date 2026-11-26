@@ -39,3 +39,22 @@ def test_extrude_cut_assembly_scope_flags(cut_model):
     assert args[19] is True   # UseAutoSelect (NOT Merge)
     assert args[20] is False  # AssemblyFeatureScope
     assert args[21] is False  # AutoSelectComponents
+
+
+def test_cut_retry_reverses_direction_and_never_flips(cut_model):
+    """@brief Пустая сторона эскиза: повтор меняет Dir, а Flip (вырез снаружи контура) не трогает."""
+    from scripts import sw_part
+    calls = cut_model.FeatureManager.cut_calls
+    results = iter([None, "feature"])
+    cut_model.FeatureManager.FeatureCut4 = lambda *args: (calls.append(args), next(results))[1]
+    feature, reversed_ = sw_part.extrude_cut_either_direction(cut_model, "Sketch1", 0.005)
+    assert feature == "feature" and reversed_ is True
+    assert [c[1] for c in calls] == [False, False]   # Flip never set
+    assert [c[2] for c in calls] == [False, True]    # Dir reversed on retry
+
+
+def test_cut_first_try_success_is_not_reversed(cut_model):
+    from scripts import sw_part
+    feature, reversed_ = sw_part.extrude_cut_either_direction(cut_model, "Sketch1", 0.005)
+    assert reversed_ is False and len(cut_model.FeatureManager.cut_calls) == 1
+    assert cut_model.FeatureManager.cut_calls[0][1] is False
