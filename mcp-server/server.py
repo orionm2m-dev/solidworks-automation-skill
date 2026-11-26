@@ -7074,6 +7074,79 @@ def solidworks_query_faces(params: SolidWorksQueryFacesInput) -> str:
     return _run_locked(op, params.response_format)
 
 
+class SolidWorksRunDraftInput(ActiveDocumentInput):
+    """A draft tool: Python run(ctx) executed against the bound SOLIDWORKS when no tool fits yet."""
+
+    purpose: str = Field(..., min_length=10, max_length=600,
+                         description="Which tool is missing and what it should do. Recorded as a request to turn this draft into a regular tool.")
+    code: Optional[str] = Field(default=None, max_length=65536,
+                                description="Python source that defines run(ctx) and returns a JSON-serialisable dict.")
+    draft_path: Optional[str] = Field(default=None, description="Absolute path of a .py draft, instead of code.")
+    params: Dict[str, Any] = Field(default_factory=dict, description="Passed to the draft as ctx.params.")
+    requires_document: bool = Field(default=True,
+                                    description="Check the active document (expected_document_path/title) and pass it as ctx.model; false for application-level drafts.")
+    caller: Optional[str] = Field(default=None, max_length=64, description="Your session name, so the tool request can be traced back.")
+    timeout_seconds: int = Field(default=120, ge=5, le=900, description="The draft process is stopped after this time.")
+    response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
+
+
+@mcp.tool(
+    name="solidworks_run_draft",
+    title="Run A Draft Tool When No Tool Fits",
+    annotations={"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
+)
+def solidworks_run_draft(params: SolidWorksRunDraftInput) -> str:
+    """When no tool fits, write the missing operation here instead of your own COM / pywin32 script.
+
+    The draft is Python that defines run(ctx) and returns a dict. It runs in a separate process attached only to the
+    SOLIDWORKS bound by solidworks_connect, under the same operation lock as other tools, and is stopped after
+    timeout_seconds. ctx: sw (application), model (active document, checked against expected_document_path/title),
+    params, mm(x), deg(x) (to SOLIDWORKS units), get(obj, name, *args) (COM property or method), log(*parts),
+    workspace, process_id. Modules of this server are importable (from scripts.sw_part import ...).
+    Every run is journalled with its source and becomes a request to make it a regular tool; describe the missing tool
+    in purpose. Available only where the node owner enabled drafts.
+
+    Example: code="def run(ctx):\n    box = ctx.get(ctx.model, 'GetPartBox', True)\n    return {'box_m': list(box)}"
+    """
+    from scripts.sw_drafts import DraftError, drafts_enabled, journal, load_source, run_draft
+
+    if not drafts_enabled():
+        return _result({"status": "error", "error_code": "DRAFTS_DISABLED",
+                        "message": "draft tools are not enabled for this server or client; describe the missing tool "
+                                   "to mcp-lead instead of scripting SOLIDWORKS yourself"}, params.response_format)
+    try:
+        code = load_source(params.code, params.draft_path)
+    except DraftError as exc:
+        return _result({"status": "error", "error_code": exc.code, "message": str(exc)}, params.response_format)
+
+    def op():
+        if _selected_process_id is None:
+            return {"status": "error", "error_code": "DRAFT_PROCESS_UNBOUND",
+                    "message": "bind your SOLIDWORKS with solidworks_connect first; drafts never pick a process themselves"}
+        document = None
+        if params.requires_document:
+            _sw, model = _active_model_required(params)
+            document = {"title": get_com_member(model, "GetTitle"), "path": get_com_member(model, "GetPathName") or ""}
+        result = run_draft(code, process_id=_selected_process_id, params=params.params,
+                           timeout_seconds=params.timeout_seconds, document=document)
+        try:
+            result["draft_id"] = journal({
+                "caller": params.caller, "client": os.environ.get("SOLIDWORKS_MCP_SHARED_CLIENT"),
+                "purpose": params.purpose, "params": params.params, "status": result.get("status"),
+                "error_code": result.get("error_code"), "message": result.get("message"),
+                "result": result.get("result"), "log": result.get("log"),
+                "elapsed_seconds": result.get("elapsed_seconds"), "process_id": _selected_process_id,
+                "document": document, "runtime_root": str(Path(__file__).resolve().parents[1]),
+                "host": os.environ.get("COMPUTERNAME"),
+            }, code)
+            result["tool_request"] = "recorded: the draft and its purpose go to mcp-lead as a request for a regular tool"
+        except OSError as exc:
+            result["journal_error"] = str(exc)
+        return result
+
+    return _run_locked(op, params.response_format)
+
+
 @mcp.tool(
     name="solidworks_list_edges",
     title="List SolidWorks Model Edges",
