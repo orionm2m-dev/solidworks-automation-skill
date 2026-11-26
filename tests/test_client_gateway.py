@@ -180,6 +180,43 @@ def test_leases_drop_ended_processes():
     assert leases.snapshot() == {} and leases.of_client("alice") is None
 
 
+def test_drafts_are_decided_per_client(tmp_path):
+    cfg = config(tmp_path)
+    cfg.clients[0].allow_drafts = True
+    cfg.child_env = {"SOLIDWORKS_MCP_ALLOW_DRAFTS": "1"}  # a node-wide setting must not enable drafts for everyone
+    gw = g.Gateway(cfg)
+    alice, bob = cfg.clients
+    env_a, env_b = gw._params(alice).env, gw._params(bob).env
+    assert env_a["SOLIDWORKS_MCP_ALLOW_DRAFTS"] == "1" and "SOLIDWORKS_MCP_ALLOW_DRAFTS" not in env_b
+    assert env_a["SOLIDWORKS_MCP_DRAFTS_DIR"] == env_b["SOLIDWORKS_MCP_DRAFTS_DIR"]  # one journal per node
+    assert not g.path_allowed(env_a["SOLIDWORKS_MCP_DRAFTS_DIR"] + "\\runs.jsonl", g.allowed_roots(cfg, alice))
+    refused = asyncio.run(gw.call_tool(bob, "solidworks_run_draft", {"params": {"purpose": "x" * 20, "code": "def run(ctx): pass"}}))
+    assert refused.isError and json.loads(refused.content[0].text)["error_code"] == "GATEWAY_DRAFTS_NOT_ALLOWED"
+    with pytest.raises(ValueError):
+        g.parse_clients([{"name": "c", "token_sha256": "0" * 64, "allow_drafts": "yes"}])
+
+
+def test_changed_client_entry_restarts_its_server(tmp_path):
+    clients = tmp_path / "clients.json"
+    _write_clients(clients, [("pc:a", "tok-pa")])
+    cfg = config(tmp_path)
+    cfg.clients_file = str(clients)
+    gw = g.Gateway(cfg)
+
+    class FakeChild:
+        stopped = False
+
+        def stop(self):
+            self.stopped = True
+
+    child = FakeChild()
+    gw.children["pc:a"] = child
+    clients.write_text(json.dumps({"clients": [{"name": "pc:a", "token_sha256": g.token_digest("tok-pa"),
+                                                "allow_drafts": True}]}), encoding="utf-8")
+    gw.refresh_clients(now=time.monotonic() + 10)
+    assert child.stopped and gw.client_for("Bearer tok-pa").allow_drafts is True
+
+
 def test_safe_relative_names():
     assert g._safe_relative("a/b.step") == "a\\b.step"
     for bad in ("..\\x", "a\\..\\b", "C:\\x", "\\\\s\\x"):

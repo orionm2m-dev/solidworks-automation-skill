@@ -51,6 +51,7 @@ class ClientConfig:
     name: str
     token_sha256: str
     allowed_roots: list[str] = field(default_factory=list)
+    allow_drafts: bool = False  # solidworks_run_draft: arbitrary Python on this PC, so only for trusted clients
 
 
 @dataclass
@@ -84,8 +85,11 @@ class GatewayConfig:
 
 def parse_clients(items: list[dict]) -> list[ClientConfig]:
     clients = [ClientConfig(name=str(item["name"]), token_sha256=str(item["token_sha256"]).lower(),
-                            allowed_roots=list(item.get("allowed_roots", []))) for item in items]
+                            allowed_roots=list(item.get("allowed_roots", [])),
+                            allow_drafts=item.get("allow_drafts", False)) for item in items]
     for client in clients:
+        if not isinstance(client.allow_drafts, bool):
+            raise ValueError(f"client {client.name}: allow_drafts must be true or false")
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}", client.name):
             raise ValueError(f"client name {client.name!r}: letters, digits, . _ : - (max 64)")
         if not re.fullmatch(r"[0-9a-f]{64}", client.token_sha256):
@@ -136,6 +140,11 @@ def _norm(path: str) -> str:
 
 def workspace_of(config: GatewayConfig, client: ClientConfig) -> str:
     return ntpath.join(config.workspace_root, client.name.replace(":", "_"))
+
+
+def drafts_dir(config: GatewayConfig) -> str:
+    """@brief Draft journal of the node: next to the client workspaces, inside none of them."""
+    return ntpath.join(config.workspace_root, "_drafts")
 
 
 def allowed_roots(config: GatewayConfig, client: ClientConfig) -> list[str]:
@@ -440,9 +449,9 @@ class Gateway:
             return
         self._clients_stamp = stamp
         self.clients_error = None
-        kept = {(c.name, c.token_sha256) for c in clients}
         for old in self.config.clients:
-            if (old.name, old.token_sha256) not in kept and old.name in self.children:
+            # Revoked, re-keyed or changed (roots, drafts): the server process restarts with the new settings.
+            if old not in clients and old.name in self.children:
                 self.children.pop(old.name).stop()
         self.config.clients = clients
 
@@ -458,7 +467,12 @@ class Gateway:
         env.pop("SOLIDWORKS_MCP_PROCESS_ID", None)
         env.update(self.config.child_env)
         env.update({"SOLIDWORKS_MCP_SHARED_CLIENT": client.name, "SOLIDWORKS_MCP_WORKSPACE": workspace,
-                    "SOLIDWORKS_MCP_REQUIRE_DOCUMENT_TARGET": "1", "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"})
+                    "SOLIDWORKS_MCP_REQUIRE_DOCUMENT_TARGET": "1", "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1",
+                    "SOLIDWORKS_MCP_DRAFTS_DIR": drafts_dir(self.config)})
+        # Drafts are decided per client here, whatever the node environment or child_env say.
+        env.pop("SOLIDWORKS_MCP_ALLOW_DRAFTS", None)
+        if client.allow_drafts:
+            env["SOLIDWORKS_MCP_ALLOW_DRAFTS"] = "1"
         return StdioServerParameters(command=self.config.child_command, args=list(self.config.child_args),
                                      env=env, cwd=workspace)
 
@@ -496,6 +510,10 @@ class Gateway:
         try:
             if name in GATEWAY_TOOLS:
                 return _json_result(self.gateway_tool(client, name, arguments))
+            if name == "solidworks_run_draft" and not client.allow_drafts:
+                raise GuardError("GATEWAY_DRAFTS_NOT_ALLOWED",
+                                 "draft tools are not enabled for this client on this node; describe the missing tool "
+                                 "to mcp-lead instead of scripting SOLIDWORKS yourself")
             check_arguments(name, arguments, allowed_roots(self.config, client), self.leases.owner_of, client.name,
                             self.leases.snapshot(), self.config.max_solidworks)
             child = await self.child(client)
@@ -549,7 +567,8 @@ class Gateway:
                     "your_server_rebound": (self.children[client.name].rebind if client.name in self.children else None),
                     "solidworks_processes": solidworks_processes(self.leases.snapshot(), client.name),
                     "active_clients": sorted(n for n, c in self.children.items() if not c.done.is_set()),
-                    "max_solidworks": self.config.max_solidworks or None, "clients_error": self.clients_error}
+                    "max_solidworks": self.config.max_solidworks or None, "clients_error": self.clients_error,
+                    "drafts_allowed": client.allow_drafts}
         if name == "workspace_list":
             sub = _safe_relative(args.get("subdir", ""))
             base = Path(workspace, sub)
