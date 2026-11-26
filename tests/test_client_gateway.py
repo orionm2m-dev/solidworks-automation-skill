@@ -340,12 +340,33 @@ def test_two_clients_are_isolated_over_http(running_gateway):
     assert after[2][1]["your_process_id"] == 4242 and after[2][1]["your_server_rebound"] == {"process_id": 4242, "ok": True}
 
 
+@pytest.mark.skipif(not WIN, reason="Windows Job Objects")
+def test_process_started_by_a_client_server_survives_its_stop(running_gateway):
+    gw, url = running_gateway
+    started = asyncio.run(_session_calls(url, "tok-a", [("spawn_sleeper", {})]))
+    pid = started[1][1]["process_id"]
+    try:
+        gw.children["alice"].stop()  # idle stop / revocation / gateway exit path of the child
+        time.sleep(4)
+        assert g.process_create_time(pid) is not None, "the grandchild died with the client's server (Job Object)"
+    finally:
+        import subprocess
+        subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True)
+
+
 @pytest.mark.skipif(not WIN, reason="workspace paths are Windows paths")
 def test_unknown_token_is_refused(running_gateway):
     import urllib.error
     import urllib.request
     _gw, url = running_gateway
     req = urllib.request.Request(url, data=b"{}", headers={"Authorization": "Bearer wrong", "Content-Type": "application/json"})
-    with pytest.raises(urllib.error.HTTPError) as e:
-        urllib.request.urlopen(req, timeout=10)
-    assert e.value.code == 401
+    status = None
+    for _ in range(3):  # the 401 is sent before the body is read; Windows sometimes resets such a connection
+        try:
+            urllib.request.urlopen(req, timeout=10)
+        except urllib.error.HTTPError as exc:
+            status = exc.code
+            break
+        except ConnectionError:
+            time.sleep(0.5)
+    assert status == 401

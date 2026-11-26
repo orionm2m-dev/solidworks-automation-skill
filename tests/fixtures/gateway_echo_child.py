@@ -27,5 +27,15 @@ def read_file(path: str) -> str:
     return json.dumps({"status": "ok", "path": path})
 
 
+@mcp.tool()
+def spawn_sleeper() -> str:
+    """Start a long-lived grandchild process, like a SOLIDWORKS launched by the real server."""
+    import subprocess
+    import sys
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"],
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    return json.dumps({"status": "ok", "process_id": proc.pid})
+
+
 if __name__ == "__main__":
     mcp.run(transport="stdio")

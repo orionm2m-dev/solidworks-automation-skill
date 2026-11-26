@@ -365,6 +365,24 @@ def exited_pid_from_result(name: str, result: types.CallToolResult) -> int | Non
 
 # ---------------------------------------------------------------- children
 
+def detach_children_from_job_objects() -> None:
+    """@brief Start client servers without the SDK's kill-on-close Job Object.
+
+    On Windows the mcp SDK puts every stdio server in a Job Object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE. SOLIDWORKS
+    started by a client's server lands in the same job and would be killed whenever that server stops (idle stop,
+    revoked token, changed client entry) and whenever the gateway exits (release switch, restart), losing unsaved work.
+    Without the job a stopped server ends alone; SOLIDWORKS stays and the next server process rebinds to it.
+    """
+    if sys.platform != "win32":
+        return
+    from mcp.os.win32 import utilities
+
+    if not callable(getattr(utilities, "_create_job_object", None)):
+        raise RuntimeError("mcp SDK changed: mcp.os.win32.utilities._create_job_object is gone; check how stdio "
+                           "servers are started before running the gateway (SOLIDWORKS must not share their job)")
+    utilities._create_job_object = lambda: None
+
+
 class Child:
     """@brief One stdio server process for one client; lives in its own task so its context is entered/exited there."""
 
@@ -409,6 +427,7 @@ class Child:
 
 class Gateway:
     def __init__(self, config: GatewayConfig):
+        detach_children_from_job_objects()
         self.config = config
         os.makedirs(config.workspace_root, exist_ok=True)
         self.leases = Leases(os.path.join(config.workspace_root, "leases.json"))
