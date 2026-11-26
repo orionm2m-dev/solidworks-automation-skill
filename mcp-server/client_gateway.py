@@ -422,8 +422,9 @@ def solidworks_processes(leases: dict[int, str], caller: str) -> list[dict]:
     if os.name != "nt":
         return []
     try:
-        out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq SLDWORKS.exe", "/FO", "CSV", "/NH"],
-                             capture_output=True, text=True, timeout=20, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+        raw = subprocess.run(["tasklist", "/FI", "IMAGENAME eq SLDWORKS.exe", "/FO", "CSV", "/NH"],
+                             capture_output=True, timeout=20, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+        out = (raw or b"").decode("oem", "replace")  # tasklist пишет в кодировке консоли
     except Exception:  # noqa: BLE001
         return []
     rows = []
