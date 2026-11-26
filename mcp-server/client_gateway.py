@@ -455,7 +455,10 @@ def _annotate(result: types.CallToolResult, node: str, client: str) -> types.Cal
                 data.setdefault("node", node)
                 item = types.TextContent(type="text", text=json.dumps(data, ensure_ascii=False))
         content.append(item)
-    return types.CallToolResult(content=content, isError=result.isError)
+    # 子进程工具若声明了输出 Schema，客户端会校验 structuredContent：原样保留。
+    return types.CallToolResult(content=content, isError=result.isError,
+                                structuredContent=getattr(result, "structuredContent", None),
+                                **({"_meta": result.meta} if getattr(result, "meta", None) else {}))
 
 
 def gateway_tool_definitions() -> list[types.Tool]:
