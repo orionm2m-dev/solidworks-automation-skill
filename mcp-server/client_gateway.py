@@ -1,0 +1,559 @@
+"""@brief Shared HTTP gateway for the SOLIDWORKS MCP server: one endpoint, one isolated server process per client.
+
+Every client is identified by its bearer token. The gateway keeps one child process of the regular stdio server
+(server.py, unchanged) per active client, so each client keeps its own SolidWorks process binding, environment,
+operation lock and failure domain. The gateway itself never talks to SolidWorks.
+
+On top of the forwarded tools the gateway adds:
+- node_status: host, release, clients, children, SolidWorks processes and their owners;
+- workspace_upload / workspace_download / workspace_list: file exchange with the client's workspace folder;
+and it enforces, before a call reaches the child:
+- absolute paths in arguments must lie in the client's workspace or its allowed roots;
+- a process_id owned by another client is refused;
+- new SolidWorks instances only by launch_mode="executable" with a startup receipt.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import contextlib
+import hashlib
+import hmac
+import json
+import ntpath
+import os
+import platform
+import re
+import socket
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import anyio
+from mcp import ClientSession, StdioServerParameters, types
+from mcp.client.stdio import stdio_client
+from mcp.server.lowlevel import Server
+
+GATEWAY_TOOLS = ("node_status", "workspace_upload", "workspace_download", "workspace_list")
+MAX_UPLOAD_BYTES = 64 * 1024 * 1024
+MAX_CHUNK_BYTES = 4 * 1024 * 1024
+_WINDOWS_ABSOLUTE = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\)")
+_PID_KEYS = {"process_id"}
+
+
+# ---------------------------------------------------------------- configuration
+
+@dataclass
+class ClientConfig:
+    name: str
+    token_sha256: str
+    allowed_roots: list[str] = field(default_factory=list)
+
+
+@dataclass
+class GatewayConfig:
+    clients: list[ClientConfig]
+    workspace_root: str
+    child_command: str
+    child_args: list[str]
+    child_env: dict[str, str] = field(default_factory=dict)
+    idle_seconds: float = 1800.0
+    release: str = ""
+
+    @staticmethod
+    def load(path: str | os.PathLike) -> "GatewayConfig":
+        data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+        clients = [ClientConfig(**item) for item in data["clients"]]
+        names = [c.name for c in clients]
+        if len(set(names)) != len(names):
+            raise ValueError("client names must be unique")
+        if any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}", n) for n in names):
+            raise ValueError("client names: letters, digits, . _ : - (max 64)")
+        child = data["child"]
+        return GatewayConfig(clients=clients, workspace_root=data["workspace_root"], child_command=child["command"],
+                             child_args=list(child.get("args", [])), child_env=dict(child.get("env", {})),
+                             idle_seconds=float(data.get("idle_seconds", 1800)), release=str(data.get("release", "")))
+
+
+def token_digest(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def client_for_token(config: GatewayConfig, authorization: str | None) -> ClientConfig | None:
+    """@brief Bearer token → client; constant-time comparison of the token digests."""
+    if not authorization or not authorization.startswith("Bearer "):
+        return None
+    supplied = token_digest(authorization[len("Bearer "):].strip())
+    found = None
+    for client in config.clients:
+        if hmac.compare_digest(supplied, client.token_sha256.lower()):
+            found = client
+    return found
+
+
+# ---------------------------------------------------------------- guards
+
+def _norm(path: str) -> str:
+    return ntpath.normcase(ntpath.normpath(path))
+
+
+def workspace_of(config: GatewayConfig, client: ClientConfig) -> str:
+    return ntpath.join(config.workspace_root, client.name.replace(":", "_"))
+
+
+def allowed_roots(config: GatewayConfig, client: ClientConfig) -> list[str]:
+    return [workspace_of(config, client), *client.allowed_roots]
+
+
+def path_allowed(path: str, roots: list[str]) -> bool:
+    """@brief Absolute Windows path inside one of the roots (no .. escape after normalisation)."""
+    target = _norm(path)
+    for root in roots:
+        base = _norm(root).rstrip("\\")
+        if target == base or target.startswith(base + "\\"):
+            return True
+    return False
+
+
+def iter_strings(value: Any, key: str = ""):
+    if isinstance(value, str):
+        yield key, value
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            yield from iter_strings(v, str(k))
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from iter_strings(item, key)
+
+
+def iter_pids(value: Any):
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if k in _PID_KEYS and isinstance(v, int) and not isinstance(v, bool):
+                yield v
+            else:
+                yield from iter_pids(v)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from iter_pids(item)
+
+
+class GuardError(ValueError):
+    def __init__(self, code: str, message: str):
+        super().__init__(f"[{code}] {message}")
+        self.code = code
+
+
+def check_arguments(name: str, arguments: dict, roots: list[str], owner_of, client: str) -> None:
+    """@brief Refuse paths outside the client's roots, foreign process ids and non-receipt launches."""
+    for key, text in iter_strings(arguments):
+        if _WINDOWS_ABSOLUTE.match(text) and not path_allowed(text, roots):
+            raise GuardError("GATEWAY_PATH_OUTSIDE_ROOTS",
+                             f"{key or 'argument'}={text!r} is outside this client's workspace and allowed roots; "
+                             "upload the file with workspace_upload or ask for the root to be allowed")
+    for pid in iter_pids(arguments):
+        owner = owner_of(pid)
+        if owner is not None and owner != client:
+            raise GuardError("GATEWAY_PROCESS_OWNED_BY_OTHER_CLIENT",
+                             f"SOLIDWORKS process {pid} belongs to another client of this node")
+    if name == "solidworks_connect" and not arguments.get("launch_new_instance") and arguments.get("process_id") is None:
+        raise GuardError("GATEWAY_CONNECT_REQUIRES_TARGET",
+                         "on a shared node pass process_id of your SOLIDWORKS, or launch_new_instance=true")
+    if name == "solidworks_connect" and arguments.get("launch_new_instance"):
+        if arguments.get("launch_mode") != "executable" or not arguments.get("startup_receipt_path"):
+            raise GuardError("GATEWAY_LAUNCH_REQUIRES_RECEIPT",
+                             "on a shared node new SOLIDWORKS instances start only with launch_mode='executable' "
+                             "and a startup_receipt_path in the workspace")
+
+
+# ---------------------------------------------------------------- leases
+
+class Leases:
+    """@brief SOLIDWORKS process → owning client, learnt from connect results; one owner per process."""
+
+    def __init__(self):
+        self._owner: dict[int, str] = {}
+
+    def owner_of(self, pid: int) -> str | None:
+        return self._owner.get(pid)
+
+    def claim(self, pid: int, client: str) -> None:
+        owner = self._owner.get(pid)
+        if owner is not None and owner != client:
+            raise GuardError("GATEWAY_PROCESS_OWNED_BY_OTHER_CLIENT", f"process {pid} already belongs to another client")
+        for other, name in list(self._owner.items()):
+            if name == client and other != pid:
+                del self._owner[other]
+        self._owner[pid] = client
+
+    def release(self, pid: int) -> None:
+        self._owner.pop(pid, None)
+
+    def of_client(self, client: str) -> int | None:
+        return next((pid for pid, name in self._owner.items() if name == client), None)
+
+    def snapshot(self) -> dict[int, str]:
+        return dict(self._owner)
+
+
+def bound_pid_from_result(result: types.CallToolResult) -> int | None:
+    """@brief process_id from a solidworks_connect JSON result (status ok)."""
+    for item in result.content:
+        text = getattr(item, "text", None)
+        if not text:
+            continue
+        try:
+            data = json.loads(text)
+        except ValueError:
+            continue
+        if isinstance(data, dict) and data.get("status") == "ok":
+            pid = data.get("process_id") or (data.get("connection") or {}).get("process_id")
+            if isinstance(pid, int) and not isinstance(pid, bool):
+                return pid
+    return None
+
+
+def exited_pid_from_result(name: str, result: types.CallToolResult) -> int | None:
+    if not name.startswith("solidworks_exit"):
+        return None
+    for item in result.content:
+        try:
+            data = json.loads(getattr(item, "text", "") or "")
+        except ValueError:
+            continue
+        if isinstance(data, dict) and data.get("process_exit_verified") is True:
+            pid = data.get("process_id")
+            if isinstance(pid, int):
+                return pid
+    return None
+
+
+# ---------------------------------------------------------------- children
+
+class Child:
+    """@brief One stdio server process for one client; lives in its own task so its context is entered/exited there."""
+
+    def __init__(self, client: ClientConfig, params: StdioServerParameters):
+        self.client = client
+        self.params = params
+        self.session: ClientSession | None = None
+        self.lock = anyio.Lock()
+        self.last_used = time.monotonic()
+        self.started = time.time()
+        self.error: str | None = None
+        self._ready = anyio.Event()
+        self._stop = anyio.Event()
+        self.done = anyio.Event()
+
+    async def run(self) -> None:
+        try:
+            async with stdio_client(self.params) as (read, write):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    self.session = session
+                    self._ready.set()
+                    await self._stop.wait()
+        except Exception as exc:  # noqa: BLE001 - reported to the next caller
+            self.error = f"{type(exc).__name__}: {exc}"
+        finally:
+            self.session = None
+            self._ready.set()
+            self.done.set()
+
+    async def ready(self) -> ClientSession:
+        await self._ready.wait()
+        if self.session is None:
+            raise RuntimeError(f"server process for client {self.client.name} did not start: {self.error}")
+        return self.session
+
+    def stop(self) -> None:
+        self._stop.set()
+
+
+class Gateway:
+    def __init__(self, config: GatewayConfig):
+        self.config = config
+        self.leases = Leases()
+        self.children: dict[str, Child] = {}
+        self.tools_cache: list[types.Tool] | None = None
+        self._tg: anyio.abc.TaskGroup | None = None
+        self.started = time.time()
+
+    # -- children
+    def _params(self, client: ClientConfig) -> StdioServerParameters:
+        workspace = workspace_of(self.config, client)
+        os.makedirs(workspace, exist_ok=True)
+        env = dict(os.environ)
+        env.pop("SOLIDWORKS_MCP_PROCESS_ID", None)
+        env.update(self.config.child_env)
+        env.update({"SOLIDWORKS_MCP_SHARED_CLIENT": client.name, "SOLIDWORKS_MCP_WORKSPACE": workspace,
+                    "SOLIDWORKS_MCP_REQUIRE_DOCUMENT_TARGET": "1", "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"})
+        return StdioServerParameters(command=self.config.child_command, args=list(self.config.child_args),
+                                     env=env, cwd=workspace)
+
+    async def child(self, client: ClientConfig) -> Child:
+        current = self.children.get(client.name)
+        if current is None or current.done.is_set():
+            current = Child(client, self._params(client))
+            self.children[client.name] = current
+            assert self._tg is not None
+            self._tg.start_soon(current.run)
+        return current
+
+    async def reap_idle(self) -> None:
+        while True:
+            await anyio.sleep(60)
+            now = time.monotonic()
+            for name, child in list(self.children.items()):
+                if child.done.is_set():
+                    self.children.pop(name, None)
+                elif not child.lock.locked() and now - child.last_used > self.config.idle_seconds:
+                    child.stop()
+
+    # -- tools
+    async def list_tools(self, client: ClientConfig) -> list[types.Tool]:
+        if self.tools_cache is None:
+            child = await self.child(client)
+            session = await child.ready()
+            async with child.lock:
+                listed = await session.list_tools()
+            self.tools_cache = [t for t in listed.tools if t.name not in GATEWAY_TOOLS]
+        return [*self.tools_cache, *gateway_tool_definitions()]
+
+    async def call_tool(self, client: ClientConfig, name: str, arguments: dict) -> types.CallToolResult:
+        arguments = arguments or {}
+        try:
+            if name in GATEWAY_TOOLS:
+                return _json_result(self.gateway_tool(client, name, arguments))
+            check_arguments(name, arguments, allowed_roots(self.config, client), self.leases.owner_of, client.name)
+            child = await self.child(client)
+            session = await child.ready()
+            async with child.lock:
+                child.last_used = time.monotonic()
+                result = await session.call_tool(name, arguments)
+                child.last_used = time.monotonic()
+        except GuardError as exc:
+            return _json_result({"status": "error", "error_code": exc.code, "message": str(exc)}, is_error=True)
+        if name == "solidworks_connect" and not result.isError:
+            pid = bound_pid_from_result(result)
+            if pid is not None:
+                try:
+                    self.leases.claim(pid, client.name)
+                except GuardError as exc:
+                    # 子进程已绑定到他人的进程：停掉它，下一次调用从未绑定的新子进程开始。
+                    child.stop()
+                    return _json_result({"status": "error", "error_code": exc.code, "message": str(exc)}, is_error=True)
+        exited = exited_pid_from_result(name, result)
+        if exited is not None:
+            self.leases.release(exited)
+        return _annotate(result, self.node_name(), client.name)
+
+    # -- gateway tools
+    def node_name(self) -> str:
+        return socket.gethostname()
+
+    def gateway_tool(self, client: ClientConfig, name: str, args: dict) -> dict:
+        workspace = workspace_of(self.config, client)
+        if name == "node_status":
+            return {"status": "ok", "node": self.node_name(), "platform": platform.platform(), "release": self.config.release,
+                    "client": client.name, "workspace": workspace, "uptime_seconds": round(time.time() - self.started),
+                    "your_process_id": self.leases.of_client(client.name),
+                    "solidworks_processes": solidworks_processes(self.leases.snapshot(), client.name),
+                    "active_clients": sorted(n for n, c in self.children.items() if not c.done.is_set())}
+        if name == "workspace_list":
+            sub = _safe_relative(args.get("subdir", ""))
+            base = Path(workspace, sub)
+            if not base.exists():
+                return {"status": "ok", "workspace": workspace, "entries": []}
+            entries = [{"name": p.name, "path": str(p), "is_dir": p.is_dir(), "bytes": p.stat().st_size if p.is_file() else None}
+                       for p in sorted(base.iterdir())][:1000]
+            return {"status": "ok", "workspace": workspace, "entries": entries}
+        if name == "workspace_upload":
+            rel = _safe_relative(args["name"])
+            if not rel:
+                raise GuardError("GATEWAY_BAD_NAME", "name must be a file path inside the workspace")
+            data = base64.b64decode(args["content_base64"], validate=True)
+            if len(data) > MAX_UPLOAD_BYTES:
+                raise GuardError("GATEWAY_UPLOAD_TOO_LARGE", f"{len(data)} bytes > {MAX_UPLOAD_BYTES}")
+            target = Path(workspace, rel)
+            if target.exists() and not args.get("overwrite", False):
+                raise GuardError("GATEWAY_FILE_EXISTS", f"{target} exists; pass overwrite=true to replace it")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+            return {"status": "ok", "path": str(target), "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+        if name == "workspace_download":
+            path = str(args["path"])
+            if not _WINDOWS_ABSOLUTE.match(path):
+                path = str(Path(workspace, _safe_relative(path)))
+            if not path_allowed(path, allowed_roots(self.config, client)):
+                raise GuardError("GATEWAY_PATH_OUTSIDE_ROOTS", f"{path} is outside this client's roots")
+            offset = int(args.get("offset", 0))
+            length = min(int(args.get("length", MAX_CHUNK_BYTES)), MAX_CHUNK_BYTES)
+            size = os.path.getsize(path)
+            with open(path, "rb") as handle:
+                handle.seek(offset)
+                chunk = handle.read(length)
+            return {"status": "ok", "path": path, "size": size, "offset": offset, "length": len(chunk),
+                    "eof": offset + len(chunk) >= size, "content_base64": base64.b64encode(chunk).decode("ascii"),
+                    "sha256_of_file": _sha256(path) if offset == 0 and len(chunk) >= size else None}
+        raise GuardError("GATEWAY_UNKNOWN_TOOL", name)
+
+
+def _safe_relative(text: str) -> str:
+    rel = str(text or "").replace("/", "\\").strip("\\")
+    if _WINDOWS_ABSOLUTE.match(str(text or "")) or any(part in ("..", "") for part in rel.split("\\") if rel):
+        raise GuardError("GATEWAY_BAD_NAME", f"{text!r} must be a relative path inside the workspace without '..'")
+    return rel
+
+
+def _sha256(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def solidworks_processes(leases: dict[int, str], caller: str) -> list[dict]:
+    """@brief SLDWORKS.exe processes on this node with their owner (own / other client / not on this node's gateway)."""
+    if os.name != "nt":
+        return []
+    try:
+        out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq SLDWORKS.exe", "/FO", "CSV", "/NH"],
+                             capture_output=True, text=True, timeout=20, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+    except Exception:  # noqa: BLE001
+        return []
+    rows = []
+    for line in out.splitlines():
+        parts = [p.strip('"') for p in line.split('","')]
+        if len(parts) > 1 and parts[1].isdigit():
+            pid = int(parts[1])
+            owner = leases.get(pid)
+            rows.append({"process_id": pid, "owner": "you" if owner == caller else ("other_client" if owner else "not_leased")})
+    return rows
+
+
+def _json_result(payload: dict, is_error: bool = False) -> types.CallToolResult:
+    return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))],
+                                isError=is_error)
+
+
+def _annotate(result: types.CallToolResult, node: str, client: str) -> types.CallToolResult:
+    """@brief Add the node name to JSON results so a caller always sees where a call ran."""
+    content = []
+    for item in result.content:
+        text = getattr(item, "text", None)
+        if text:
+            try:
+                data = json.loads(text)
+            except ValueError:
+                data = None
+            if isinstance(data, dict):
+                data.setdefault("node", node)
+                item = types.TextContent(type="text", text=json.dumps(data, ensure_ascii=False))
+        content.append(item)
+    return types.CallToolResult(content=content, isError=result.isError)
+
+
+def gateway_tool_definitions() -> list[types.Tool]:
+    return [
+        types.Tool(name="node_status", description="This SOLIDWORKS node: host, release, your workspace, your process and the SOLIDWORKS processes on the node with their owners. Read-only.",
+                   inputSchema={"type": "object", "properties": {}, "additionalProperties": False}),
+        types.Tool(name="workspace_upload", description="Write a file (base64) into your workspace on the node; returns its absolute path for other tools. Max 64 MiB.",
+                   inputSchema={"type": "object", "properties": {"name": {"type": "string", "description": "Relative path inside the workspace."},
+                                "content_base64": {"type": "string"}, "overwrite": {"type": "boolean", "default": False}},
+                                "required": ["name", "content_base64"], "additionalProperties": False}),
+        types.Tool(name="workspace_download", description="Read a file from your workspace or allowed roots in chunks (base64, max 4 MiB per call).",
+                   inputSchema={"type": "object", "properties": {"path": {"type": "string", "description": "Absolute path, or relative to the workspace."},
+                                "offset": {"type": "integer", "default": 0, "minimum": 0},
+                                "length": {"type": "integer", "default": MAX_CHUNK_BYTES, "minimum": 1}},
+                                "required": ["path"], "additionalProperties": False}),
+        types.Tool(name="workspace_list", description="List files in your workspace on the node.",
+                   inputSchema={"type": "object", "properties": {"subdir": {"type": "string", "default": ""}}, "additionalProperties": False}),
+    ]
+
+
+# ---------------------------------------------------------------- server wiring
+
+def build_server(gateway: Gateway) -> Server:
+    server = Server("solidworks-gateway")
+
+    def _client() -> ClientConfig:
+        request = server.request_context.request
+        headers = getattr(request, "headers", None)
+        client = client_for_token(gateway.config, headers.get("authorization") if headers is not None else None)
+        if client is None:
+            raise PermissionError("unknown client token")
+        return client
+
+    @server.list_tools()
+    async def _list_tools() -> list[types.Tool]:
+        return await gateway.list_tools(_client())
+
+    @server.call_tool(validate_input=False)
+    async def _call_tool(name: str, arguments: dict) -> types.CallToolResult:
+        return await gateway.call_tool(_client(), name, arguments)
+
+    return server
+
+
+class BearerMiddleware:
+    """@brief 401 for requests without a known client token; nothing reaches MCP without one."""
+
+    def __init__(self, app, config: GatewayConfig):
+        self.app, self.config = app, config
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            header = dict(scope.get("headers", [])).get(b"authorization", b"").decode("latin-1")
+            if client_for_token(self.config, header) is None:
+                await send({"type": "http.response.start", "status": 401,
+                            "headers": [(b"content-type", b"text/plain"), (b"www-authenticate", b"Bearer realm=solidworks")]})
+                await send({"type": "http.response.body", "body": b"Unauthorized"})
+                return
+        await self.app(scope, receive, send)
+
+
+def build_app(gateway: Gateway):
+    from starlette.applications import Starlette
+    from starlette.routing import Mount
+    from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+
+    manager = StreamableHTTPSessionManager(app=build_server(gateway), stateless=False)
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_app):
+        async with anyio.create_task_group() as tg:
+            gateway._tg = tg
+            tg.start_soon(gateway.reap_idle)
+            async with manager.run():
+                yield
+            for child in gateway.children.values():
+                child.stop()
+            tg.cancel_scope.cancel()
+
+    async def mcp_endpoint(scope, receive, send):
+        await manager.handle_request(scope, receive, send)
+
+    app = Starlette(routes=[Mount("/mcp", app=mcp_endpoint)], lifespan=lifespan)
+    return BearerMiddleware(app, gateway.config)
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Shared HTTP gateway for the SOLIDWORKS MCP server")
+    parser.add_argument("--config", required=True, help="JSON: clients (name, token_sha256, allowed_roots), workspace_root, child")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8790)
+    args = parser.parse_args(argv)
+    if args.host not in ("127.0.0.1", "localhost", "::1"):
+        parser.error("the gateway listens on loopback only; remote clients come through a tunnel")
+    import uvicorn
+    gateway = Gateway(GatewayConfig.load(args.config))
+    uvicorn.run(build_app(gateway), host=args.host, port=args.port, log_level="warning")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

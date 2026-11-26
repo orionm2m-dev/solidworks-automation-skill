@@ -565,7 +565,7 @@ def activate_model_for_preview(model):
     title = get_com_member(model, "GetTitle")
     if not title:
         return False
-    bound = "SOLIDWORKS_MCP_PROCESS_ID" in os.environ
+    bound = "SOLIDWORKS_MCP_PROCESS_ID" in os.environ or bool(os.environ.get("SOLIDWORKS_MCP_SHARED_CLIENT"))
     if bound:
         # 不能使用全局活动对象；即使目标已退出也禁止回退到其它实例。
         sw, _ = connect_solidworks(visible=False)

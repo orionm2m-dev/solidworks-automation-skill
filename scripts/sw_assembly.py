@@ -75,7 +75,7 @@ def _as_alias_list(aliases):
 
 def _active_solidworks_app():
     """获取当前应用；存在进程绑定时只连接该目标，不回退到默认实例。"""
-    if "SOLIDWORKS_MCP_PROCESS_ID" in os.environ:
+    if "SOLIDWORKS_MCP_PROCESS_ID" in os.environ or os.environ.get("SOLIDWORKS_MCP_SHARED_CLIENT"):
         # 失败必须传递给调用方，不能让添加组件流程使用另一应用。
         return connect_solidworks(visible=False)[0]
     try:

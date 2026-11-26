@@ -669,7 +669,7 @@ def _comtypes_document_names(package, document_count: int) -> list[str]:
 
 def _active_solidworks_major() -> int | None:
     """@brief 返回当前 SolidWorks 类型库主版本，例如 SW2024 为 32。"""
-    if "SOLIDWORKS_MCP_PROCESS_ID" in os.environ:
+    if "SOLIDWORKS_MCP_PROCESS_ID" in os.environ or os.environ.get("SOLIDWORKS_MCP_SHARED_CLIENT"):
         # 绑定失败必须向上传递，不能改从另一个实例推断版本。
         sw, _model = connect_solidworks(wait_seconds=0)
         revision = str(get_com_member(sw, "RevisionNumber"))
@@ -965,7 +965,7 @@ def _comtypes_active_model(sw, source_path: str):
 
 def _guard_comtypes_process_target():
     """未实现 PID 选择的 comtypes 兜底不得越过已绑定进程的边界。"""
-    if "SOLIDWORKS_MCP_PROCESS_ID" in os.environ:
+    if "SOLIDWORKS_MCP_PROCESS_ID" in os.environ or os.environ.get("SOLIDWORKS_MCP_SHARED_CLIENT"):
         raise RuntimeError(
             "SW_PROCESS_TARGET_FALLBACK_UNSUPPORTED: PID-bound mode disables the "
             "comtypes Pack and Go fallback before COM access; use the selected "

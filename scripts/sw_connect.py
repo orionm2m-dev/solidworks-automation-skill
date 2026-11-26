@@ -258,6 +258,19 @@ def close_owned_solidworks(sw, started_by_cad_studio, expected_pid=None):
     return False
 
 
+SHARED_CLIENT_ENV = "SOLIDWORKS_MCP_SHARED_CLIENT"
+
+
+def shared_client():
+    """@brief 由共享网关启动的子进程：客户端名称；否则 None。"""
+    return os.environ.get(SHARED_CLIENT_ENV) or None
+
+
+def strict_process_target():
+    """@brief True 时禁止“连接任意正在运行的 SOLIDWORKS”的回退：已绑定 PID，或运行在共享网关下。"""
+    return "SOLIDWORKS_MCP_PROCESS_ID" in os.environ or shared_client() is not None
+
+
 def _selected_process_id(process_id):
     """验证显式 PID；未传参时继承当前 MCP 进程的绑定。"""
     if process_id is None:
@@ -566,6 +579,10 @@ def connect_solidworks(version=None, wait_seconds=5, visible=True, return_metada
 
     verified_new_pid = None
     startup = None
+    if launch_new_instance and launch_mode != "executable" and shared_client() is not None:
+        # COM 启动可能返回他人已在运行的实例（2026-11-23 实例）；共享节点只接受带回执的可执行文件启动。
+        raise SolidWorksConnectionError("SW_SHARED_LAUNCH_REQUIRES_EXECUTABLE", "launch",
+                                        "shared node: launch_mode='executable' with startup_receipt_path is required")
     if launch_new_instance:
         if launch_mode == "executable":
             from scripts.sw_executable_launch import launch_executable
@@ -578,6 +595,11 @@ def connect_solidworks(version=None, wait_seconds=5, visible=True, return_metada
         sw, moniker = _connect_process(process_id, version)
         print(f"已连接到指定 SolidWorks 实例（PID: {process_id}）")
     else:
+        if shared_client() is not None:
+            raise SolidWorksConnectionError(
+                "SW_PROCESS_UNBOUND", "attach",
+                "shared node: no SOLIDWORKS process is bound to this client; call solidworks_connect with "
+                "process_id, or with launch_new_instance=true, launch_mode='executable' and a startup receipt")
         # 默认连接：启动和附着共享同一把互斥锁，避免多个 worker 同时拉起实例；
         # 只有启动前进程清单中不存在的 PID 才算本会话启动，ROT 未注册时不重复 Dispatch。
         with _LaunchGuard():

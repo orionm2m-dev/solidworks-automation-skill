@@ -1,0 +1,178 @@
+"""Общий HTTP-шлюз MCP SolidWorks: клиенты по токенам, изоляция, проверки путей и процессов, обмен файлами."""
+import asyncio
+import base64
+import json
+import socket
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "mcp-server"))
+
+import client_gateway as g  # noqa: E402
+
+CHILD = Path(__file__).resolve().parent / "fixtures" / "gateway_echo_child.py"
+WIN = sys.platform == "win32"
+
+
+def config(tmp_path, extra_roots=None):
+    return g.GatewayConfig(
+        clients=[g.ClientConfig("alice", g.token_digest("tok-a"), extra_roots or []),
+                 g.ClientConfig("bob", g.token_digest("tok-b"))],
+        workspace_root=str(tmp_path / "work"), child_command=sys.executable, child_args=[str(CHILD)], idle_seconds=600)
+
+
+# ------------------------------------------------------------------ pure guards
+
+def test_token_maps_to_client(tmp_path):
+    c = config(tmp_path)
+    assert g.client_for_token(c, "Bearer tok-a").name == "alice"
+    assert g.client_for_token(c, "Bearer tok-b").name == "bob"
+    assert g.client_for_token(c, "Bearer nope") is None
+    assert g.client_for_token(c, None) is None and g.client_for_token(c, "tok-a") is None
+
+
+def test_path_roots_and_dotdot_escape():
+    roots = ["C:\\work\\alice", "Z:\\mnt\\projects\\bms"]
+    assert g.path_allowed("C:\\work\\alice\\a.SLDPRT", roots)
+    assert g.path_allowed("c:/WORK/alice/sub/b.step", roots)
+    assert not g.path_allowed("C:\\work\\alice\\..\\bob\\x.SLDPRT", roots)
+    assert not g.path_allowed("C:\\work\\alicefoo\\x", roots)
+    assert g.path_allowed("Z:\\mnt\\projects\\bms\\cad\\x.SLDASM", roots)
+    assert not g.path_allowed("\\\\server\\share\\x", roots)
+
+
+def test_check_arguments_paths_pids_and_launch():
+    roots = ["C:\\work\\alice"]
+    owner = {111: "bob"}.get
+    g.check_arguments("solidworks_open_document", {"path": "C:\\work\\alice\\p.SLDPRT"}, roots, owner, "alice")
+    with pytest.raises(g.GuardError) as e:
+        g.check_arguments("solidworks_open_document", {"path": "C:\\Users\\x\\p.SLDPRT"}, roots, owner, "alice")
+    assert e.value.code == "GATEWAY_PATH_OUTSIDE_ROOTS"
+    with pytest.raises(g.GuardError) as e:
+        g.check_arguments("x", {"nested": [{"paths": ["D:\\a"]}]}, roots, owner, "alice")
+    assert e.value.code == "GATEWAY_PATH_OUTSIDE_ROOTS"
+    with pytest.raises(g.GuardError) as e:
+        g.check_arguments("solidworks_exit_empty_session", {"process_id": 111}, roots, owner, "alice")
+    assert e.value.code == "GATEWAY_PROCESS_OWNED_BY_OTHER_CLIENT"
+    with pytest.raises(g.GuardError) as e:
+        g.check_arguments("solidworks_connect", {}, roots, owner, "alice")
+    assert e.value.code == "GATEWAY_CONNECT_REQUIRES_TARGET"
+    with pytest.raises(g.GuardError) as e:
+        g.check_arguments("solidworks_connect", {"launch_new_instance": True, "launch_mode": "com"}, roots, owner, "alice")
+    assert e.value.code == "GATEWAY_LAUNCH_REQUIRES_RECEIPT"
+    g.check_arguments("solidworks_connect", {"launch_new_instance": True, "launch_mode": "executable",
+                                             "startup_receipt_path": "C:\\work\\alice\\r.json"}, roots, owner, "alice")
+    g.check_arguments("solidworks_connect", {"process_id": 222}, roots, owner, "alice")
+
+
+def test_leases_one_owner_per_process_and_rebinding():
+    leases = g.Leases()
+    leases.claim(10, "alice")
+    with pytest.raises(g.GuardError):
+        leases.claim(10, "bob")
+    leases.claim(20, "alice")  # alice moves to another process: old lease dropped
+    assert leases.owner_of(10) is None and leases.of_client("alice") == 20
+    leases.release(20)
+    assert leases.of_client("alice") is None
+
+
+def test_safe_relative_names():
+    assert g._safe_relative("a/b.step") == "a\\b.step"
+    for bad in ("..\\x", "a\\..\\b", "C:\\x", "\\\\s\\x"):
+        with pytest.raises(g.GuardError):
+            g._safe_relative(bad)
+
+
+@pytest.mark.skipif(not WIN, reason="workspace paths are Windows paths")
+def test_workspace_upload_list_download(tmp_path):
+    gw = g.Gateway(config(tmp_path))
+    alice = gw.config.clients[0]
+    data = b"STEP-DATA" * 1000
+    up = gw.gateway_tool(alice, "workspace_upload", {"name": "in/part.step", "content_base64": base64.b64encode(data).decode()})
+    assert Path(up["path"]).read_bytes() == data
+    with pytest.raises(g.GuardError):
+        gw.gateway_tool(alice, "workspace_upload", {"name": "in/part.step", "content_base64": "AA=="})
+    listing = gw.gateway_tool(alice, "workspace_list", {"subdir": "in"})
+    assert [e["name"] for e in listing["entries"]] == ["part.step"]
+    down = gw.gateway_tool(alice, "workspace_download", {"path": "in/part.step"})
+    assert base64.b64decode(down["content_base64"]) == data and down["eof"] is True
+    bob = gw.config.clients[1]
+    with pytest.raises(g.GuardError):
+        gw.gateway_tool(bob, "workspace_download", {"path": up["path"]})
+
+
+# ------------------------------------------------------------------ end to end over HTTP
+
+def _free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+@pytest.fixture
+def running_gateway(tmp_path):
+    import uvicorn
+    gw = g.Gateway(config(tmp_path))
+    port = _free_port()
+    server = uvicorn.Server(uvicorn.Config(g.build_app(gw), host="127.0.0.1", port=port, log_level="warning"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    for _ in range(100):
+        if server.started:
+            break
+        time.sleep(0.1)
+    yield gw, f"http://127.0.0.1:{port}/mcp/"
+    server.should_exit = True
+    thread.join(timeout=20)
+
+
+async def _session_calls(url, token, calls):
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamablehttp_client
+    out = []
+    async with streamablehttp_client(url, headers={"Authorization": f"Bearer {token}"}) as (r, w, _):
+        async with ClientSession(r, w) as s:
+            await s.initialize()
+            tools = [t.name for t in (await s.list_tools()).tools]
+            out.append(tools)
+            for name, args in calls:
+                res = await s.call_tool(name, args)
+                out.append((res.isError, json.loads(res.content[0].text)))
+    return out
+
+
+@pytest.mark.skipif(not WIN, reason="workspace paths are Windows paths")
+def test_two_clients_are_isolated_over_http(running_gateway):
+    gw, url = running_gateway
+    a = asyncio.run(_session_calls(url, "tok-a", [("whoami", {}), ("solidworks_connect", {"process_id": 111})]))
+    tools = a[0]
+    assert {"whoami", "node_status", "workspace_upload"} <= set(tools)
+    assert a[1][1]["client"] == "alice" and a[1][1]["workspace"].endswith("alice")
+    assert a[2][1]["node"] and gw.leases.owner_of(111) == "alice"
+    b = asyncio.run(_session_calls(url, "tok-b", [
+        ("whoami", {}),
+        ("solidworks_connect", {"process_id": 111}),
+        ("read_file", {"path": "C:\\Windows\\win.ini"}),
+        ("node_status", {}),
+    ]))
+    assert b[1][1]["client"] == "bob" and b[1][1]["child_pid"] != a[1][1]["child_pid"]
+    assert b[2][0] is True and b[2][1]["error_code"] == "GATEWAY_PROCESS_OWNED_BY_OTHER_CLIENT"
+    assert b[3][0] is True and b[3][1]["error_code"] == "GATEWAY_PATH_OUTSIDE_ROOTS"
+    assert b[4][1]["client"] == "bob" and b[4][1]["your_process_id"] is None
+    again = asyncio.run(_session_calls(url, "tok-a", [("whoami", {})]))
+    assert again[1][1]["child_pid"] == a[1][1]["child_pid"]  # reconnect reuses alice's server process
+
+
+@pytest.mark.skipif(not WIN, reason="workspace paths are Windows paths")
+def test_unknown_token_is_refused(running_gateway):
+    import urllib.error
+    import urllib.request
+    _gw, url = running_gateway
+    req = urllib.request.Request(url, data=b"{}", headers={"Authorization": "Bearer wrong", "Content-Type": "application/json"})
+    with pytest.raises(urllib.error.HTTPError) as e:
+        urllib.request.urlopen(req, timeout=10)
+    assert e.value.code == 401
