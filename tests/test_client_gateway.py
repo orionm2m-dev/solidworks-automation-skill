@@ -67,6 +67,17 @@ def test_check_arguments_paths_pids_and_launch():
     g.check_arguments("solidworks_connect", {"launch_new_instance": True, "launch_mode": "executable",
                                              "startup_receipt_path": "C:\\work\\alice\\r.json"}, roots, owner, "alice")
     g.check_arguments("solidworks_connect", {"process_id": 222}, roots, owner, "alice")
+    # Как приходят реальные вызовы сервера: всё внутри params.
+    with pytest.raises(g.GuardError) as e:
+        g.check_arguments("solidworks_connect", {"params": {"launch_new_instance": True, "launch_mode": "com"}}, roots, owner, "alice")
+    assert e.value.code == "GATEWAY_LAUNCH_REQUIRES_RECEIPT"
+    with pytest.raises(g.GuardError) as e:
+        g.check_arguments("solidworks_connect", {"params": {}}, roots, owner, "alice")
+    assert e.value.code == "GATEWAY_CONNECT_REQUIRES_TARGET"
+    with pytest.raises(g.GuardError) as e:
+        g.check_arguments("solidworks_exit_empty_session", {"params": {"process_id": 111}}, roots, owner, "alice")
+    assert e.value.code == "GATEWAY_PROCESS_OWNED_BY_OTHER_CLIENT"
+    g.check_arguments("solidworks_connect", {"params": {"process_id": 222}}, roots, owner, "alice")
 
 
 def test_leases_one_owner_per_process_and_rebinding():

@@ -147,6 +147,12 @@ class GuardError(ValueError):
         self.code = code
 
 
+def tool_params(arguments: dict) -> dict:
+    """@brief Server tools take one Pydantic model argument named params; gateway checks read inside it."""
+    inner = arguments.get("params") if isinstance(arguments, dict) else None
+    return inner if isinstance(inner, dict) else (arguments or {})
+
+
 def check_arguments(name: str, arguments: dict, roots: list[str], owner_of, client: str) -> None:
     """@brief Refuse paths outside the client's roots, foreign process ids and non-receipt launches."""
     for key, text in iter_strings(arguments):
@@ -159,11 +165,12 @@ def check_arguments(name: str, arguments: dict, roots: list[str], owner_of, clie
         if owner is not None and owner != client:
             raise GuardError("GATEWAY_PROCESS_OWNED_BY_OTHER_CLIENT",
                              f"SOLIDWORKS process {pid} belongs to another client of this node")
-    if name == "solidworks_connect" and not arguments.get("launch_new_instance") and arguments.get("process_id") is None:
+    params = tool_params(arguments)
+    if name == "solidworks_connect" and not params.get("launch_new_instance") and params.get("process_id") is None:
         raise GuardError("GATEWAY_CONNECT_REQUIRES_TARGET",
                          "on a shared node pass process_id of your SOLIDWORKS, or launch_new_instance=true")
-    if name == "solidworks_connect" and arguments.get("launch_new_instance"):
-        if arguments.get("launch_mode") != "executable" or not arguments.get("startup_receipt_path"):
+    if name == "solidworks_connect" and params.get("launch_new_instance"):
+        if params.get("launch_mode") != "executable" or not params.get("startup_receipt_path"):
             raise GuardError("GATEWAY_LAUNCH_REQUIRES_RECEIPT",
                              "on a shared node new SOLIDWORKS instances start only with launch_mode='executable' "
                              "and a startup_receipt_path in the workspace")
