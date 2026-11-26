@@ -4130,6 +4130,13 @@ class SolidWorksExportInput(ActiveDocumentInput):
     output_path: str = Field(..., min_length=1, description="Absolute output file path.")
     export_format: ExportFormat = Field(..., description="Export format.")
     stl_quality: str = Field(default="fine", description="STL quality: coarse or fine.")
+    mesh_deviation_mm: Optional[float] = Field(
+        default=None, gt=0, le=5, allow_inf_nan=False,
+        description="glb/gltf only: maximum chord deviation of the tessellation in mm, applied to the document and every "
+                    "resolved component for this export and restored afterwards (e.g. 0.01 for web pages). Default: "
+                    "each document's own image quality.")
+    mesh_optimize_edge_length: Optional[bool] = Field(
+        default=None, description="glb/gltf only: SOLIDWORKS 'optimize edge length' (finer long edges) for this export.")
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
 
 
@@ -8519,10 +8526,38 @@ def solidworks_set_appearance(params: SolidWorksSetAppearanceInput) -> str:
     },
 )
 def solidworks_export_active(params: SolidWorksExportInput) -> str:
-    """Export the active SolidWorks document to STEP, STL, IGES, Parasolid, PDF, DXF, or glTF/GLB (keeps appearances)."""
+    """Export the active SolidWorks document to STEP, STL, IGES, Parasolid, PDF, DXF, or glTF/GLB (keeps appearances).
+
+    glb/gltf: mesh_deviation_mm sets one tessellation accuracy for the whole assembly (otherwise each part keeps its
+    own image quality and round bodies may come out faceted); the result reports triangles and vertices of the file."""
+
+    gltf = params.export_format in (ExportFormat.GLB, ExportFormat.GLTF)
+    if not gltf and (params.mesh_deviation_mm is not None or params.mesh_optimize_edge_length is not None):
+        return _result({"status": "error", "error_code": "MESH_OPTIONS_GLTF_ONLY",
+                        "message": "mesh_deviation_mm and mesh_optimize_edge_length apply to glb/gltf exports only"},
+                       params.response_format)
 
     def op():
+        from scripts.sw_mesh_quality import glb_mesh_summary, gltf_mesh_summary, temporary_mesh_quality
+
         _sw, model = _active_model_required(params)
+        output = str(Path(os.path.expandvars(params.output_path)).expanduser().resolve())
+        if gltf:
+            with temporary_mesh_quality(model, params.mesh_deviation_mm, params.mesh_optimize_edge_length) as mesh:
+                if mesh.get("applied"):
+                    get_com_member(model, "GraphicsRedraw2")
+                success = bool(export_to_gltf(model, params.output_path))
+            result = {"status": "ok" if success else "failed", "success": success, "output_path": output,
+                      "format": params.export_format.value, "document": _model_summary(model), "mesh_quality": mesh}
+            if success:
+                try:
+                    if params.export_format == ExportFormat.GLB:
+                        result["mesh"] = glb_mesh_summary(output)
+                    else:
+                        result["mesh"] = gltf_mesh_summary(json.loads(Path(output).read_text(encoding="utf-8")))
+                except (OSError, ValueError, KeyError) as exc:
+                    result["mesh_error"] = str(exc)
+            return result
         exporters = {
             ExportFormat.GLB: lambda: export_to_gltf(model, params.output_path),
             ExportFormat.GLTF: lambda: export_to_gltf(model, params.output_path),
