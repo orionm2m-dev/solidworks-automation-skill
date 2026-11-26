@@ -62,20 +62,54 @@ class GatewayConfig:
     child_env: dict[str, str] = field(default_factory=dict)
     idle_seconds: float = 1800.0
     release: str = ""
+    clients_file: str = ""
+    max_solidworks: int = 0  # 0: no limit on SOLIDWORKS processes started through this node
+    inline_clients: list[ClientConfig] | None = None  # clients written in the config itself (loaded configs)
 
     @staticmethod
     def load(path: str | os.PathLike) -> "GatewayConfig":
         data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
-        clients = [ClientConfig(**item) for item in data["clients"]]
-        names = [c.name for c in clients]
-        if len(set(names)) != len(names):
-            raise ValueError("client names must be unique")
-        if any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}", n) for n in names):
-            raise ValueError("client names: letters, digits, . _ : - (max 64)")
+        clients_file = str(data.get("clients_file", ""))
+        if clients_file and not os.path.isabs(clients_file):
+            clients_file = str(Path(path).resolve().parent / clients_file)
+        inline = parse_clients(data.get("clients", []))
+        clients = merge_clients(inline, load_clients_file(clients_file) if clients_file else [])
         child = data["child"]
         return GatewayConfig(clients=clients, workspace_root=data["workspace_root"], child_command=child["command"],
                              child_args=list(child.get("args", [])), child_env=dict(child.get("env", {})),
-                             idle_seconds=float(data.get("idle_seconds", 1800)), release=str(data.get("release", "")))
+                             idle_seconds=float(data.get("idle_seconds", 1800)), release=str(data.get("release", "")),
+                             clients_file=clients_file, max_solidworks=int(data.get("max_solidworks", 0)),
+                             inline_clients=inline)
+
+
+def parse_clients(items: list[dict]) -> list[ClientConfig]:
+    clients = [ClientConfig(name=str(item["name"]), token_sha256=str(item["token_sha256"]).lower(),
+                            allowed_roots=list(item.get("allowed_roots", []))) for item in items]
+    for client in clients:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}", client.name):
+            raise ValueError(f"client name {client.name!r}: letters, digits, . _ : - (max 64)")
+        if not re.fullmatch(r"[0-9a-f]{64}", client.token_sha256):
+            raise ValueError(f"client {client.name}: token_sha256 must be 64 hex digits")
+    return clients
+
+
+def load_clients_file(path: str) -> list[ClientConfig]:
+    """@brief Clients kept in a separate file, so tokens are added and revoked without restarting the gateway."""
+    if not os.path.exists(path):
+        return []
+    data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    return parse_clients(data.get("clients", []) if isinstance(data, dict) else data)
+
+
+def merge_clients(*groups: list[ClientConfig]) -> list[ClientConfig]:
+    merged = [client for group in groups for client in group]
+    names = [c.name for c in merged]
+    digests = [c.token_sha256 for c in merged]
+    if len(set(names)) != len(names):
+        raise ValueError("client names must be unique")
+    if len(set(digests)) != len(digests):
+        raise ValueError("every client needs its own token")
+    return merged
 
 
 def token_digest(token: str) -> str:
@@ -153,7 +187,8 @@ def tool_params(arguments: dict) -> dict:
     return inner if isinstance(inner, dict) else (arguments or {})
 
 
-def check_arguments(name: str, arguments: dict, roots: list[str], owner_of, client: str) -> None:
+def check_arguments(name: str, arguments: dict, roots: list[str], owner_of, client: str,
+                    leased: dict[int, str] | None = None, max_solidworks: int = 0) -> None:
     """@brief Refuse paths outside the client's roots, foreign process ids and non-receipt launches."""
     for key, text in iter_strings(arguments):
         if _WINDOWS_ABSOLUTE.match(text) and not path_allowed(text, roots):
@@ -170,6 +205,12 @@ def check_arguments(name: str, arguments: dict, roots: list[str], owner_of, clie
                              f"SOLIDWORKS process {pid} was not started through this node by this client; start your own "
                              "with solidworks_connect(launch_new_instance=true, launch_mode='executable', startup_receipt_path=...)")
     params = tool_params(arguments)
+    if name == "solidworks_connect" and params.get("launch_new_instance") and max_solidworks:
+        others = sum(1 for owner in (leased or {}).values() if owner != client)
+        if others >= max_solidworks:
+            raise GuardError("GATEWAY_NODE_FULL",
+                             f"this node already runs {others} SOLIDWORKS processes of other clients (limit {max_solidworks}); "
+                             "try later or another node")
     if name == "solidworks_connect" and not params.get("launch_new_instance") and params.get("process_id") is None:
         raise GuardError("GATEWAY_CONNECT_REQUIRES_TARGET",
                          "on a shared node pass process_id of your SOLIDWORKS, or launch_new_instance=true")
@@ -348,6 +389,49 @@ class Gateway:
         self.tools_cache: list[types.Tool] | None = None
         self._tg: anyio.abc.TaskGroup | None = None
         self.started = time.time()
+        self.clients_error: str | None = None
+        self._inline = list(config.inline_clients if config.inline_clients is not None else config.clients)
+        self._clients_stamp = self._stamp()
+        self._clients_checked = time.monotonic()
+        if config.clients_file:
+            config.clients = merge_clients(self._inline, load_clients_file(config.clients_file))
+
+    # -- clients
+    def _stamp(self):
+        """@brief Digest of the clients file (small; a content digest also catches edits within one mtime tick)."""
+        if not self.config.clients_file:
+            return None
+        try:
+            return hashlib.sha256(Path(self.config.clients_file).read_bytes()).hexdigest()
+        except OSError:
+            return None
+
+    def refresh_clients(self, now: float | None = None) -> None:
+        """@brief Re-read the clients file when it changed (checked at most every 2 s); revoked clients stop at once."""
+        now = time.monotonic() if now is None else now
+        if not self.config.clients_file or now - self._clients_checked < 2.0:
+            return
+        self._clients_checked = now
+        stamp = self._stamp()
+        if stamp == self._clients_stamp:
+            return
+        try:
+            clients = merge_clients(self._inline, load_clients_file(self.config.clients_file))
+        except (ValueError, KeyError, TypeError) as exc:
+            self.clients_error = f"{self.config.clients_file}: {exc}; previous clients kept"
+            print(self.clients_error, file=sys.stderr, flush=True)
+            return
+        self._clients_stamp = stamp
+        self.clients_error = None
+        kept = {(c.name, c.token_sha256) for c in clients}
+        for old in self.config.clients:
+            if (old.name, old.token_sha256) not in kept and old.name in self.children:
+                self.children.pop(old.name).stop()
+        self.config.clients = clients
+
+    def client_for(self, authorization: str | None) -> ClientConfig | None:
+        self.refresh_clients()
+        return client_for_token(self.config, authorization)
 
     # -- children
     def _params(self, client: ClientConfig) -> StdioServerParameters:
@@ -395,7 +479,8 @@ class Gateway:
         try:
             if name in GATEWAY_TOOLS:
                 return _json_result(self.gateway_tool(client, name, arguments))
-            check_arguments(name, arguments, allowed_roots(self.config, client), self.leases.owner_of, client.name)
+            check_arguments(name, arguments, allowed_roots(self.config, client), self.leases.owner_of, client.name,
+                            self.leases.snapshot(), self.config.max_solidworks)
             child = await self.child(client)
             session = await child.ready()
             async with child.lock:
@@ -410,7 +495,7 @@ class Gateway:
                 try:
                     self.leases.claim(pid, client.name)
                 except GuardError as exc:
-                    # 子进程已绑定到他人的进程：停掉它，下一次调用从未绑定的新子进程开始。
+                    # The child is now bound to another client's process: stop it, the next call starts unbound.
                     child.stop()
                     return _json_result({"status": "error", "error_code": exc.code, "message": str(exc)}, is_error=True)
         exited = exited_pid_from_result(name, result)
@@ -429,7 +514,8 @@ class Gateway:
                     "client": client.name, "workspace": workspace, "uptime_seconds": round(time.time() - self.started),
                     "your_process_id": self.leases.of_client(client.name),
                     "solidworks_processes": solidworks_processes(self.leases.snapshot(), client.name),
-                    "active_clients": sorted(n for n, c in self.children.items() if not c.done.is_set())}
+                    "active_clients": sorted(n for n, c in self.children.items() if not c.done.is_set()),
+                    "max_solidworks": self.config.max_solidworks or None, "clients_error": self.clients_error}
         if name == "workspace_list":
             sub = _safe_relative(args.get("subdir", ""))
             base = Path(workspace, sub)
@@ -491,7 +577,7 @@ def solidworks_processes(leases: dict[int, str], caller: str) -> list[dict]:
     try:
         raw = subprocess.run(["tasklist", "/FI", "IMAGENAME eq SLDWORKS.exe", "/FO", "CSV", "/NH"],
                              capture_output=True, timeout=20, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
-        out = (raw or b"").decode("oem", "replace")  # tasklist пишет в кодировке консоли
+        out = (raw or b"").decode("oem", "replace")  # tasklist writes in the console code page
     except Exception:  # noqa: BLE001
         return []
     rows = []
@@ -523,7 +609,7 @@ def _annotate(result: types.CallToolResult, node: str, client: str) -> types.Cal
                 data.setdefault("node", node)
                 item = types.TextContent(type="text", text=json.dumps(data, ensure_ascii=False))
         content.append(item)
-    # 子进程工具若声明了输出 Schema，客户端会校验 structuredContent：原样保留。
+    # Clients validate structuredContent of tools with an output schema: pass it through unchanged.
     return types.CallToolResult(content=content, isError=result.isError,
                                 structuredContent=getattr(result, "structuredContent", None),
                                 **({"_meta": result.meta} if getattr(result, "meta", None) else {}))
@@ -555,7 +641,7 @@ def build_server(gateway: Gateway) -> Server:
     def _client() -> ClientConfig:
         request = server.request_context.request
         headers = getattr(request, "headers", None)
-        client = client_for_token(gateway.config, headers.get("authorization") if headers is not None else None)
+        client = gateway.client_for(headers.get("authorization") if headers is not None else None)
         if client is None:
             raise PermissionError("unknown client token")
         return client
@@ -574,13 +660,13 @@ def build_server(gateway: Gateway) -> Server:
 class BearerMiddleware:
     """@brief 401 for requests without a known client token; nothing reaches MCP without one."""
 
-    def __init__(self, app, config: GatewayConfig):
-        self.app, self.config = app, config
+    def __init__(self, app, gateway: "Gateway"):
+        self.app, self.gateway = app, gateway
 
     async def __call__(self, scope, receive, send):
         if scope["type"] == "http":
             header = dict(scope.get("headers", [])).get(b"authorization", b"").decode("latin-1")
-            if client_for_token(self.config, header) is None:
+            if self.gateway.client_for(header) is None:
                 await send({"type": "http.response.start", "status": 401,
                             "headers": [(b"content-type", b"text/plain"), (b"www-authenticate", b"Bearer realm=solidworks")]})
                 await send({"type": "http.response.body", "body": b"Unauthorized"})
@@ -610,12 +696,14 @@ def build_app(gateway: Gateway):
         await manager.handle_request(scope, receive, send)
 
     app = Starlette(routes=[Mount("/mcp", app=mcp_endpoint)], lifespan=lifespan)
-    return BearerMiddleware(app, gateway.config)
+    return BearerMiddleware(app, gateway)
 
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Shared HTTP gateway for the SOLIDWORKS MCP server")
-    parser.add_argument("--config", required=True, help="JSON: clients (name, token_sha256, allowed_roots), workspace_root, child")
+    parser.add_argument("--config", required=True,
+                        help="JSON: workspace_root, child, clients and/or clients_file (name, token_sha256, allowed_roots), "
+                             "max_solidworks, idle_seconds, release")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8790)
     args = parser.parse_args(argv)

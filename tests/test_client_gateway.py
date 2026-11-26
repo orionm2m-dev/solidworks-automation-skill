@@ -108,6 +108,68 @@ def test_leases_one_owner_per_process_and_rebinding():
     assert leases.of_client("alice") is None
 
 
+def test_check_arguments_node_limit():
+    roots = ["C:\\work\\alice"]
+    launch = {"params": {"launch_new_instance": True, "launch_mode": "executable",
+                         "startup_receipt_path": "C:\\work\\alice\\r.json"}}
+    leased = {10: "bob", 20: "carol"}
+    with pytest.raises(g.GuardError) as e:
+        g.check_arguments("solidworks_connect", launch, roots, leased.get, "alice", leased, 2)
+    assert e.value.code == "GATEWAY_NODE_FULL"
+    g.check_arguments("solidworks_connect", launch, roots, leased.get, "alice", leased, 3)
+    g.check_arguments("solidworks_connect", launch, roots, leased.get, "alice", leased, 0)  # 0 = no limit
+    mine = {10: "bob", 20: "alice"}  # relaunching replaces alice's own process: it does not count
+    g.check_arguments("solidworks_connect", launch, roots, mine.get, "alice", mine, 2)
+
+
+def _write_clients(path, pairs):
+    path.write_text(json.dumps({"clients": [{"name": n, "token_sha256": g.token_digest(t)} for n, t in pairs]}),
+                    encoding="utf-8")
+
+
+def test_clients_file_is_reloaded_and_revocation_stops_the_child(tmp_path):
+    clients = tmp_path / "clients.json"
+    _write_clients(clients, [("remote:s1", "tok-s1")])
+    cfg = config(tmp_path)
+    cfg.clients_file = str(clients)
+    gw = g.Gateway(cfg)
+    assert gw.client_for("Bearer tok-s1").name == "remote:s1"
+    assert gw.client_for("Bearer tok-a").name == "alice"  # clients of the config itself stay
+    assert gw.client_for("Bearer tok-s2") is None
+
+    class FakeChild:
+        stopped = False
+
+        def stop(self):
+            self.stopped = True
+
+    child = FakeChild()
+    gw.children["remote:s1"] = child
+    _write_clients(clients, [("remote:s2", "tok-s2")])
+    gw.refresh_clients(now=time.monotonic() + 10)
+    assert gw.client_for("Bearer tok-s1") is None and child.stopped and "remote:s1" not in gw.children
+    assert gw.client_for("Bearer tok-s2").name == "remote:s2"
+    clients.write_text("{broken", encoding="utf-8")  # a bad edit keeps the previous clients
+    gw.refresh_clients(now=time.monotonic() + 20)
+    assert gw.client_for("Bearer tok-s2").name == "remote:s2" and gw.clients_error
+
+
+def test_config_load_validates_clients(tmp_path):
+    clients = tmp_path / "clients.json"
+    _write_clients(clients, [("remote:s1", "tok-s1")])
+    base = {"workspace_root": str(tmp_path / "w"), "child": {"command": "python"}, "clients_file": "clients.json",
+            "clients": [{"name": "local", "token_sha256": g.token_digest("tok-l")}], "max_solidworks": 3}
+    path = tmp_path / "gateway.json"
+    path.write_text(json.dumps(base), encoding="utf-8")
+    loaded = g.GatewayConfig.load(path)
+    assert [c.name for c in loaded.clients] == ["local", "remote:s1"] and loaded.max_solidworks == 3
+    for bad in ([{"name": "x y", "token_sha256": "0" * 64}], [{"name": "x", "token_sha256": "abc"}],
+                [{"name": "remote:s1", "token_sha256": "0" * 64}], [{"name": "z", "token_sha256": g.token_digest("tok-s1")}]):
+        path.write_text(json.dumps({**base, "clients": bad}), encoding="utf-8")
+        with pytest.raises(ValueError):
+            g.GatewayConfig.load(path)
+
+
 def test_safe_relative_names():
     assert g._safe_relative("a/b.step") == "a\\b.step"
     for bad in ("..\\x", "a\\..\\b", "C:\\x", "\\\\s\\x"):
