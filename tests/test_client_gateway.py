@@ -242,6 +242,33 @@ def test_workspace_upload_list_download(tmp_path):
         gw.gateway_tool(bob, "workspace_download", {"path": up["path"]})
 
 
+@pytest.mark.skipif(not WIN, reason="workspace paths are Windows paths")
+def test_workspace_upload_in_parts(tmp_path):
+    import hashlib
+    gw = g.Gateway(config(tmp_path))
+    alice = gw.config.clients[0]
+    data = bytes(range(256)) * 20000  # 5 MB
+    part = g.MAX_UPLOAD_PART_BYTES
+    with pytest.raises(g.GuardError) as e:
+        gw.gateway_tool(alice, "workspace_upload", {"name": "big.bin", "content_base64": base64.b64encode(data).decode()})
+    assert e.value.code == "GATEWAY_UPLOAD_TOO_LARGE"
+    chunks = [data[i:i + part] for i in range(0, len(data), part)]
+    for i, chunk in enumerate(chunks):
+        last = i == len(chunks) - 1
+        answer = gw.gateway_tool(alice, "workspace_upload", {
+            "name": "big.bin", "content_base64": base64.b64encode(chunk).decode(), "offset": i * part,
+            "complete": last, **({"sha256": hashlib.sha256(data).hexdigest()} if last else {})})
+    assert answer["bytes"] == len(data) and Path(answer["path"]).read_bytes() == data
+    assert not Path(answer["path"] + ".part").exists()
+    with pytest.raises(g.GuardError) as e:  # a gap in the offsets is refused
+        gw.gateway_tool(alice, "workspace_upload", {"name": "gap.bin", "content_base64": "AAAA", "offset": 0, "complete": False})
+        gw.gateway_tool(alice, "workspace_upload", {"name": "gap.bin", "content_base64": "AAAA", "offset": 10, "overwrite": True})
+    assert e.value.code == "GATEWAY_UPLOAD_OFFSET"
+    with pytest.raises(g.GuardError) as e:
+        gw.gateway_tool(alice, "workspace_upload", {"name": "bad.bin", "content_base64": "AAAA", "sha256": "0" * 64})
+    assert e.value.code == "GATEWAY_UPLOAD_CHECKSUM" and not Path(gw.config.workspace_root, "alice", "bad.bin").exists()
+
+
 # ------------------------------------------------------------------ end to end over HTTP
 
 def _free_port():

@@ -38,7 +38,8 @@ from mcp.client.stdio import stdio_client
 from mcp.server.lowlevel import Server
 
 GATEWAY_TOOLS = ("node_status", "workspace_upload", "workspace_download", "workspace_list")
-MAX_UPLOAD_BYTES = 64 * 1024 * 1024
+MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024  # whole file sent in parts
+MAX_UPLOAD_PART_BYTES = 2 * 1024 * 1024  # one call: base64 of it must stay under the SDK request limit (4 MB)
 MAX_CHUNK_BYTES = 4 * 1024 * 1024
 _WINDOWS_ABSOLUTE = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\)")
 _PID_KEYS = {"process_id"}
@@ -582,14 +583,38 @@ class Gateway:
             if not rel:
                 raise GuardError("GATEWAY_BAD_NAME", "name must be a file path inside the workspace")
             data = base64.b64decode(args["content_base64"], validate=True)
-            if len(data) > MAX_UPLOAD_BYTES:
-                raise GuardError("GATEWAY_UPLOAD_TOO_LARGE", f"{len(data)} bytes > {MAX_UPLOAD_BYTES}")
+            if len(data) > MAX_UPLOAD_PART_BYTES:
+                raise GuardError("GATEWAY_UPLOAD_TOO_LARGE",
+                                 f"{len(data)} bytes in one call > {MAX_UPLOAD_PART_BYTES}; send parts with offset/complete")
             target = Path(workspace, rel)
-            if target.exists() and not args.get("overwrite", False):
+            part = target.with_name(target.name + ".part")
+            offset = int(args.get("offset", 0))
+            overwrite = bool(args.get("overwrite", False))
+            if target.exists() and not overwrite:
                 raise GuardError("GATEWAY_FILE_EXISTS", f"{target} exists; pass overwrite=true to replace it")
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(data)
-            return {"status": "ok", "path": str(target), "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+            if offset == 0:
+                part.write_bytes(data)
+            else:
+                have = part.stat().st_size if part.exists() else 0
+                if have != offset:
+                    raise GuardError("GATEWAY_UPLOAD_OFFSET", f"offset {offset} but {have} bytes received so far; "
+                                     "continue from that offset or restart at 0")
+                if have + len(data) > MAX_UPLOAD_BYTES:
+                    part.unlink()
+                    raise GuardError("GATEWAY_UPLOAD_TOO_LARGE", f"file over {MAX_UPLOAD_BYTES} bytes")
+                with part.open("ab") as handle:
+                    handle.write(data)
+            size = part.stat().st_size
+            if not args.get("complete", True):
+                return {"status": "ok", "partial": True, "path": str(target), "received": size}
+            digest = _sha256(str(part))
+            expected = args.get("sha256")
+            if expected and expected.lower() != digest:
+                part.unlink()
+                raise GuardError("GATEWAY_UPLOAD_CHECKSUM", f"sha256 of the received file {digest} != {expected}; send it again")
+            os.replace(part, target)
+            return {"status": "ok", "path": str(target), "bytes": size, "sha256": digest}
         if name == "workspace_download":
             path = str(args["path"])
             if not _WINDOWS_ABSOLUTE.match(path):
@@ -672,9 +697,12 @@ def gateway_tool_definitions() -> list[types.Tool]:
     return [
         types.Tool(name="node_status", description="This SOLIDWORKS node: host, release, your workspace, your process and the SOLIDWORKS processes on the node with their owners. Read-only.",
                    inputSchema={"type": "object", "properties": {}, "additionalProperties": False}),
-        types.Tool(name="workspace_upload", description="Write a file (base64) into your workspace on the node; returns its absolute path for other tools. Max 64 MiB.",
+        types.Tool(name="workspace_upload", description="Write a file (base64) into your workspace on the node; returns its absolute path for other tools. At most 2 MiB per call: send larger files in parts (offset = bytes sent so far, complete=false until the last part, sha256 of the whole file with the last part).",
                    inputSchema={"type": "object", "properties": {"name": {"type": "string", "description": "Relative path inside the workspace."},
-                                "content_base64": {"type": "string"}, "overwrite": {"type": "boolean", "default": False}},
+                                "content_base64": {"type": "string"}, "overwrite": {"type": "boolean", "default": False},
+                                "offset": {"type": "integer", "minimum": 0, "default": 0},
+                                "complete": {"type": "boolean", "default": True},
+                                "sha256": {"type": "string", "description": "Optional sha256 hex of the whole file, checked on complete."}},
                                 "required": ["name", "content_base64"], "additionalProperties": False}),
         types.Tool(name="workspace_download", description="Read a file from your workspace or allowed roots in chunks (base64, max 4 MiB per call).",
                    inputSchema={"type": "object", "properties": {"path": {"type": "string", "description": "Absolute path, or relative to the workspace."},
