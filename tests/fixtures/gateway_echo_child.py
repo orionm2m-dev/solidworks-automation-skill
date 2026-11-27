@@ -37,5 +37,17 @@ def spawn_sleeper() -> str:
     return json.dumps({"status": "ok", "process_id": proc.pid})
 
 
+@mcp.tool()
+def slow(seconds: float = 5.0) -> str:
+    import time
+    time.sleep(seconds)
+    return json.dumps({"status": "ok", "slept": seconds})
+
+
+@mcp.tool()
+def crash() -> str:
+    os._exit(3)
+
+
 if __name__ == "__main__":
     mcp.run(transport="stdio")

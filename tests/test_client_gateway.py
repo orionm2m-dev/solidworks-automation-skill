@@ -118,8 +118,13 @@ def test_check_arguments_node_limit():
     assert e.value.code == "GATEWAY_NODE_FULL"
     g.check_arguments("solidworks_connect", launch, roots, leased.get, "alice", leased, 3)
     g.check_arguments("solidworks_connect", launch, roots, leased.get, "alice", leased, 0)  # 0 = no limit
-    mine = {10: "bob", 20: "alice"}  # relaunching replaces alice's own process: it does not count
-    g.check_arguments("solidworks_connect", launch, roots, mine.get, "alice", mine, 2)
+    mine = {10: "bob", 20: "alice"}  # a second launch would orphan alice's first SOLIDWORKS
+    with pytest.raises(g.GuardError) as e:
+        g.check_arguments("solidworks_connect", launch, roots, mine.get, "alice", mine, 0)
+    assert e.value.code == "GATEWAY_ALREADY_HAS_SOLIDWORKS"
+    with pytest.raises(g.GuardError) as e:  # launches still running for other clients count toward the limit
+        g.check_arguments("solidworks_connect", launch, roots, {10: "bob"}.get, "alice", {10: "bob"}, 2, pending_launches=1)
+    assert e.value.code == "GATEWAY_NODE_FULL"
 
 
 def _write_clients(path, pairs):
@@ -338,6 +343,34 @@ def test_two_clients_are_isolated_over_http(running_gateway):
     after = asyncio.run(_session_calls(url, "tok-a", [("whoami", {}), ("node_status", {})]))
     assert after[1][1]["child_pid"] != a[1][1]["child_pid"]
     assert after[2][1]["your_process_id"] == 4242 and after[2][1]["your_server_rebound"] == {"process_id": 4242, "ok": True}
+
+
+@pytest.mark.skipif(not WIN, reason="workspace paths are Windows paths")
+def test_stopped_or_crashed_server_ends_the_call_and_the_next_call_gets_a_new_one(running_gateway):
+    gw, url = running_gateway
+    first = asyncio.run(_session_calls(url, "tok-a", [("whoami", {})]))[1][1]["child_pid"]
+
+    async def stop_during_slow_call():
+        from mcp import ClientSession
+        from mcp.client.streamable_http import streamablehttp_client
+        async with streamablehttp_client(url, headers={"Authorization": "Bearer tok-a"}) as (r, w, _):
+            async with ClientSession(r, w) as s:
+                await s.initialize()
+                async def stopper():
+                    await anyio.sleep(1.5)
+                    gw.children["alice"].stop()
+                async with anyio.create_task_group() as tg:
+                    tg.start_soon(stopper)
+                    started = time.monotonic()
+                    res = await s.call_tool("slow", {"seconds": 20})
+                return res, time.monotonic() - started
+
+    import anyio
+    res, took = asyncio.run(stop_during_slow_call())
+    assert res.isError and json.loads(res.content[0].text)["error_code"] == "GATEWAY_SERVER_STOPPED" and took < 10
+    crashed = asyncio.run(_session_calls(url, "tok-a", [("crash", {}), ("whoami", {})]))
+    assert crashed[1][0] is True and crashed[1][1]["error_code"] == "GATEWAY_SERVER_STOPPED"
+    assert crashed[2][1]["child_pid"] not in (first, None)
 
 
 @pytest.mark.skipif(not WIN, reason="Windows Job Objects")

@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any
 
 import anyio
+import anyio.to_thread
 from mcp import ClientSession, StdioServerParameters, types
 from mcp.client.stdio import stdio_client
 from mcp.server.lowlevel import Server
@@ -198,7 +199,7 @@ def tool_params(arguments: dict) -> dict:
 
 
 def check_arguments(name: str, arguments: dict, roots: list[str], owner_of, client: str,
-                    leased: dict[int, str] | None = None, max_solidworks: int = 0) -> None:
+                    leased: dict[int, str] | None = None, max_solidworks: int = 0, pending_launches: int = 0) -> None:
     """@brief Refuse paths outside the client's roots, foreign process ids and non-receipt launches."""
     for key, text in iter_strings(arguments):
         if _WINDOWS_ABSOLUTE.match(text) and not path_allowed(text, roots):
@@ -215,8 +216,15 @@ def check_arguments(name: str, arguments: dict, roots: list[str], owner_of, clie
                              f"SOLIDWORKS process {pid} was not started through this node by this client; start your own "
                              "with solidworks_connect(launch_new_instance=true, launch_mode='executable', startup_receipt_path=...)")
     params = tool_params(arguments)
+    if name == "solidworks_connect" and params.get("launch_new_instance"):
+        own = [pid for pid, owner in (leased or {}).items() if owner == client]
+        if own:
+            # A second launch would leave the first SOLIDWORKS running without an owner (and outside the node limit).
+            raise GuardError("GATEWAY_ALREADY_HAS_SOLIDWORKS",
+                             f"you already own SOLIDWORKS process {own[0]} on this node; use it "
+                             f"(solidworks_connect process_id={own[0]}) or close it with solidworks_exit_empty_session first")
     if name == "solidworks_connect" and params.get("launch_new_instance") and max_solidworks:
-        others = sum(1 for owner in (leased or {}).values() if owner != client)
+        others = sum(1 for owner in (leased or {}).values() if owner != client) + pending_launches
         if others >= max_solidworks:
             raise GuardError("GATEWAY_NODE_FULL",
                              f"this node already runs {others} SOLIDWORKS processes of other clients (limit {max_solidworks}); "
@@ -265,6 +273,9 @@ class Leases:
     """
 
     def __init__(self, path: str | None = None, create_time=process_create_time):
+        import threading
+
+        self._mutex = threading.RLock()
         self._owner: dict[int, str] = {}
         self._created: dict[int, float | None] = {}
         self._path = path
@@ -294,8 +305,12 @@ class Leases:
 
     def prune(self) -> None:
         """@brief Drop processes that ended without solidworks_exit (crash, closed by hand) or whose PID was reused."""
+        with self._mutex:
+            self._prune()
+
+    def _prune(self) -> None:
         gone = []
-        for pid in self._owner:
+        for pid in list(self._owner):
             now, created = self._create_time(pid), self._created.get(pid)
             if now is None or (created is not None and abs(now - created) >= 1.0):
                 gone.append(pid)
@@ -306,6 +321,10 @@ class Leases:
             self._save()
 
     def claim(self, pid: int, client: str) -> None:
+        with self._mutex:
+            self._claim(pid, client)
+
+    def _claim(self, pid: int, client: str) -> None:
         owner = self._owner.get(pid)
         if owner is not None and owner != client:
             raise GuardError("GATEWAY_PROCESS_OWNED_BY_OTHER_CLIENT", f"process {pid} already belongs to another client")
@@ -318,17 +337,20 @@ class Leases:
         self._save()
 
     def release(self, pid: int) -> None:
-        self._owner.pop(pid, None)
-        self._created.pop(pid, None)
-        self._save()
+        with self._mutex:
+            self._owner.pop(pid, None)
+            self._created.pop(pid, None)
+            self._save()
 
     def of_client(self, client: str) -> int | None:
-        self.prune()
-        return next((pid for pid, name in self._owner.items() if name == client), None)
+        with self._mutex:
+            self._prune()
+            return next((pid for pid, name in self._owner.items() if name == client), None)
 
     def snapshot(self) -> dict[int, str]:
-        self.prune()
-        return dict(self._owner)
+        with self._mutex:
+            self._prune()
+            return dict(self._owner)
 
 
 def bound_pid_from_result(result: types.CallToolResult) -> int | None:
@@ -424,6 +446,41 @@ class Child:
     def stop(self) -> None:
         self._stop.set()
 
+    @property
+    def stopping(self) -> bool:
+        return self._stop.is_set() or self.done.is_set()
+
+    async def call(self, name: str, arguments: dict) -> types.CallToolResult:
+        """@brief Forward one call; ends with ServerStopped when the server is stopped or dies meanwhile."""
+        session = await self.ready()
+        outcome: dict = {}
+
+        async def forward(scope: anyio.CancelScope) -> None:
+            try:
+                outcome["result"] = await session.call_tool(name, arguments)
+            except Exception as exc:  # noqa: BLE001 - transport closed: the server process ended
+                outcome["error"] = exc
+            scope.cancel()
+
+        async def watch(scope: anyio.CancelScope) -> None:
+            await self._stop.wait()
+            scope.cancel()
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(forward, tg.cancel_scope)
+            tg.start_soon(watch, tg.cancel_scope)
+        if "result" in outcome:
+            return outcome["result"]
+        self.stop()  # a broken transport is never reused
+        detail = outcome.get("error")
+        raise ServerStopped(f"the server process of this client ended during {name}"
+                            + (f" ({type(detail).__name__}: {detail})" if detail else " (stopped by the gateway)")
+                            + "; call again: a new one starts and rebinds to your SOLIDWORKS")
+
+
+class ServerStopped(RuntimeError):
+    pass
+
 
 class Gateway:
     def __init__(self, config: GatewayConfig):
@@ -433,6 +490,7 @@ class Gateway:
         self.leases = Leases(os.path.join(config.workspace_root, "leases.json"))
         self.children: dict[str, Child] = {}
         self.tools_cache: list[types.Tool] | None = None
+        self.launching: set[str] = set()
         self._tg: anyio.abc.TaskGroup | None = None
         self.started = time.time()
         self.clients_error: str | None = None
@@ -498,7 +556,7 @@ class Gateway:
 
     async def child(self, client: ClientConfig) -> Child:
         current = self.children.get(client.name)
-        if current is None or current.done.is_set():
+        if current is None or current.stopping:
             current = Child(client, self._params(client))
             self.children[client.name] = current
             assert self._tg is not None
@@ -511,7 +569,8 @@ class Gateway:
             now = time.monotonic()
             for name, child in list(self.children.items()):
                 if child.done.is_set():
-                    self.children.pop(name, None)
+                    if self.children.get(name) is child:
+                        self.children.pop(name, None)
                 elif not child.lock.locked() and now - child.last_used > self.config.idle_seconds:
                     child.stop()
 
@@ -528,33 +587,45 @@ class Gateway:
     async def call_tool(self, client: ClientConfig, name: str, arguments: dict) -> types.CallToolResult:
         arguments = arguments or {}
         try:
-            if name in GATEWAY_TOOLS:
-                return _json_result(self.gateway_tool(client, name, arguments))
+            if name in GATEWAY_TOOLS:  # file and process I/O: off the event loop
+                return _json_result(await anyio.to_thread.run_sync(self.gateway_tool, client, name, arguments))
             if name == "solidworks_run_draft" and not client.allow_drafts:
                 raise GuardError("GATEWAY_DRAFTS_NOT_ALLOWED",
                                  "draft tools are not enabled for this client on this node; describe the missing tool "
                                  "to mcp-lead instead of scripting SOLIDWORKS yourself")
+            launching = name == "solidworks_connect" and bool(tool_params(arguments).get("launch_new_instance"))
             check_arguments(name, arguments, allowed_roots(self.config, client), self.leases.owner_of, client.name,
-                            self.leases.snapshot(), self.config.max_solidworks)
-            child = await self.child(client)
-            session = await child.ready()
-            async with child.lock:
-                if not child.rebind_checked:
-                    await self._rebind(client, child, session, name)
-                child.last_used = time.monotonic()
-                result = await session.call_tool(name, arguments)
-                child.last_used = time.monotonic()
+                            self.leases.snapshot(), self.config.max_solidworks,
+                            pending_launches=len(self.launching - {client.name}))
+            if launching:
+                self.launching.add(client.name)  # same event-loop step as the check: no other launch slips in
+            try:
+                # A connect is never cut halfway: a launched SOLIDWORKS must end up leased to its client.
+                with anyio.CancelScope(shield=name == "solidworks_connect"):
+                    child = await self.child(client)
+                    session = await child.ready()
+                    async with child.lock:
+                        if not child.rebind_checked:
+                            await self._rebind(client, child, session, name)
+                        child.last_used = time.monotonic()
+                        result = await child.call(name, arguments)
+                        child.last_used = time.monotonic()
+                    if name == "solidworks_connect" and not result.isError:
+                        pid = bound_pid_from_result(result)
+                        if pid is not None:
+                            try:
+                                self.leases.claim(pid, client.name)
+                            except GuardError:
+                                # The child is now bound to another client's process: stop it, the next call starts unbound.
+                                child.stop()
+                                raise
+            finally:
+                self.launching.discard(client.name)
         except GuardError as exc:
             return _json_result({"status": "error", "error_code": exc.code, "message": str(exc)}, is_error=True)
-        if name == "solidworks_connect" and not result.isError:
-            pid = bound_pid_from_result(result)
-            if pid is not None:
-                try:
-                    self.leases.claim(pid, client.name)
-                except GuardError as exc:
-                    # The child is now bound to another client's process: stop it, the next call starts unbound.
-                    child.stop()
-                    return _json_result({"status": "error", "error_code": exc.code, "message": str(exc)}, is_error=True)
+        except (ServerStopped, RuntimeError) as exc:
+            return _json_result({"status": "error", "error_code": "GATEWAY_SERVER_STOPPED", "message": str(exc)},
+                                is_error=True)
         exited = exited_pid_from_result(name, result)
         if exited is not None:
             self.leases.release(exited)
@@ -568,7 +639,7 @@ class Gateway:
         if pid is None or name == "solidworks_connect":
             return
         try:
-            result = await session.call_tool("solidworks_connect", {"params": {"process_id": pid}})
+            result = await child.call("solidworks_connect", {"params": {"process_id": pid}})
             ok = not result.isError and bound_pid_from_result(result) == pid
             child.rebind = {"process_id": pid, "ok": ok}
         except Exception as exc:  # noqa: BLE001 - the forwarded call reports the binding state itself
@@ -584,9 +655,9 @@ class Gateway:
             return {"status": "ok", "node": self.node_name(), "platform": platform.platform(), "release": self.config.release,
                     "client": client.name, "workspace": workspace, "uptime_seconds": round(time.time() - self.started),
                     "your_process_id": self.leases.of_client(client.name),
-                    "your_server_rebound": (self.children[client.name].rebind if client.name in self.children else None),
+                    "your_server_rebound": getattr(self.children.get(client.name), "rebind", None),
                     "solidworks_processes": solidworks_processes(self.leases.snapshot(), client.name),
-                    "active_clients": sorted(n for n, c in self.children.items() if not c.done.is_set()),
+                    "active_clients": sorted(n for n, c in list(self.children.items()) if not c.stopping),
                     "max_solidworks": self.config.max_solidworks or None, "clients_error": self.clients_error,
                     "drafts_allowed": client.allow_drafts}
         if name == "workspace_list":
