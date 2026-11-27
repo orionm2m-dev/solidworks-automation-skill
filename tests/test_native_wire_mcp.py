@@ -112,12 +112,16 @@ def test_native_results_preserve_success_and_save_facts(operation, monkeypatch, 
     monkeypatch.setattr(server, "connect_solidworks", lambda **kwargs: (object(), None), raising=False)
     monkeypatch.setattr(server, "_artifact_access", lambda: SimpleNamespace(publish=lambda payload: []))
     monkeypatch.setattr(native, "invoke_native", invoke)
+    import scripts.sw_connect as sw_connect_module
+    monkeypatch.setattr(sw_connect_module, "ensure_default_templates", lambda sw: calls.append("templates") or {})
     tool_name, params = requests[operation]
     result = json.loads(server.mcp._tool_manager._tools[tool_name].fn(params))
     # 宿主 _run_locked 为 COM 操作附加运行时身份；它不属于后端结果本身。
     assert isinstance(result.pop("runtime_identity"), dict)
     assert result == backend_result
-    assert calls == [{"dry_run": "build"}.get(operation, operation)]
+    # Import makes a new part from the default template: templates are prepared first, as in open_document.
+    expected = ["templates", "import"] if operation == "import" else [{"dry_run": "build"}.get(operation, operation)]
+    assert calls == expected
 
 
 def test_real_save_failure_is_still_an_error(monkeypatch):

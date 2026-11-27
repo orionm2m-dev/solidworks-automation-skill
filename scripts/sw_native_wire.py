@@ -120,9 +120,10 @@ def invoke_native(sw, target, action, timeout_seconds=240, **values):
 
 def register_tools(mcp, connect, run_locked, response_enum):
     """注册固定操作集，沿用宿主进程绑定与操作锁。"""
-    def run(params,action,timeout_seconds=240,**values):
+    def run(params,action,timeout_seconds=240,prepare=None,**values):
         def op():
             sw,_=connect(wait_seconds=1)
+            if prepare: prepare(sw)
             return invoke_native(sw,params.expected_document_path,action,timeout_seconds=timeout_seconds,**values)
         return run_locked(op,response_enum(params.response_format))
 
@@ -145,7 +146,12 @@ def register_tools(mcp, connect, run_locked, response_enum):
         src,dst=Path(params.step_path),Path(params.output_path)
         if not src.is_absolute() or not src.is_file() or src.suffix.lower() not in {'.step','.stp'}: raise ValueError('Existing absolute STEP path required')
         if not dst.is_absolute() or dst.exists() or dst.suffix.lower()!='.sldprt' or not dst.parent.is_dir(): raise ValueError('New absolute SLDPRT path in existing directory required')
-        return run(params,'import',step_path=str(src),output_path=str(dst))
+        def templates(sw):
+            # LoadFile4 makes the new part from the default part template; on a fresh install that preference may be
+            # empty or point nowhere, and the import fails with swGenericError (1). Same preparation as open_document.
+            from scripts.sw_connect import ensure_default_templates
+            ensure_default_templates(sw)
+        return run(params,'import',prepare=templates,step_path=str(src),output_path=str(dst))
 
     @mcp.tool(name='solidworks_replace_component_preserving_transform',annotations={'readOnlyHint':False,'destructiveHint':False})
     def replace(params:ReplaceInput)->str:
