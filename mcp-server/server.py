@@ -7120,7 +7120,7 @@ def solidworks_run_draft(params: SolidWorksRunDraftInput) -> str:
     if not drafts_enabled():
         return _result({"status": "error", "error_code": "DRAFTS_DISABLED",
                         "message": "draft tools are not enabled for this server or client; describe the missing tool "
-                                   "to mcp-lead instead of scripting SOLIDWORKS yourself"}, params.response_format)
+                                   "to the server maintainers instead of scripting SOLIDWORKS yourself"}, params.response_format)
     try:
         code = load_source(params.code, params.draft_path)
     except DraftError as exc:
@@ -7146,7 +7146,7 @@ def solidworks_run_draft(params: SolidWorksRunDraftInput) -> str:
                 "document": document, "runtime_root": str(Path(__file__).resolve().parents[1]),
                 "host": os.environ.get("COMPUTERNAME"),
             }, code)
-            result["tool_request"] = "recorded: the draft and its purpose go to mcp-lead as a request for a regular tool"
+            result["tool_request"] = "recorded: the draft and its purpose are kept as a request for a regular tool"
         except OSError as exc:
             result["journal_error"] = str(exc)
         return result
