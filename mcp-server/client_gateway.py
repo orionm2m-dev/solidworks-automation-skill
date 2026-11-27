@@ -968,14 +968,45 @@ def build_app(gateway: Gateway):
     return BearerMiddleware(app, gateway)
 
 
+def selftest(server_py: str) -> int:
+    """@brief Release check before activation: the release's server starts over stdio and lists its tools."""
+    detach_children_from_job_objects()
+    root = str(Path(server_py).resolve().parents[1])
+    env = dict(os.environ, SOLIDWORKS_MCP_RUNTIME_ROOT=root, PYTHONIOENCODING="utf-8", PYTHONUTF8="1",
+               SOLIDWORKS_MCP_SHARED_CLIENT="selftest")
+    env.pop("SOLIDWORKS_MCP_PROCESS_ID", None)
+
+    async def run() -> int:
+        params = StdioServerParameters(command=sys.executable, args=[server_py], env=env, cwd=root)
+        with anyio.fail_after(300):
+            async with stdio_client(params) as (read, write):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    tools = (await session.list_tools()).tools
+        print(json.dumps({"status": "ok", "server": server_py, "tools": len(tools)}))
+        return 0 if tools else 1
+
+    try:
+        return anyio.run(run)
+    except Exception as exc:  # noqa: BLE001
+        print(json.dumps({"status": "error", "server": server_py, "message": f"{type(exc).__name__}: {exc}"}))
+        return 1
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Shared HTTP gateway for the SOLIDWORKS MCP server")
-    parser.add_argument("--config", required=True,
+    parser.add_argument("--config", required="--selftest" not in (sys.argv if argv is None else argv),
                         help="JSON: workspace_root, child, clients and/or clients_file (name, token_sha256, allowed_roots), "
                              "max_solidworks, idle_seconds, release")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8790)
+    parser.add_argument("--selftest", metavar="SERVER_PY",
+                        help="start this server.py as a client server would be started, list its tools and exit (0 = ok)")
+    if argv is not None and "--selftest" in argv and "--config" not in argv:
+        argv = [*argv, "--config", "-"]
     args = parser.parse_args(argv)
+    if args.selftest:
+        sys.exit(selftest(args.selftest))
     if args.host not in ("127.0.0.1", "localhost", "::1"):
         parser.error("the gateway listens on loopback only; remote clients come through a tunnel")
     import uvicorn
