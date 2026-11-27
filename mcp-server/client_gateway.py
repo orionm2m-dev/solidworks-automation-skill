@@ -546,7 +546,9 @@ class Gateway:
         self._tg: anyio.abc.TaskGroup | None = None
         self.started = time.time()
         self.clients_error: str | None = None
-        self._inline = list(config.inline_clients if config.inline_clients is not None else config.clients)
+        if config.inline_clients is None:  # built in code: what it lists now is the inline part, once
+            config.inline_clients = list(config.clients)
+        self._inline = list(config.inline_clients)
         self._clients_stamp = self._stamp()
         self._clients_checked = time.monotonic()
         if config.clients_file:
