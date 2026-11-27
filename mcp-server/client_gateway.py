@@ -113,6 +113,9 @@ def merge_clients(*groups: list[ClientConfig]) -> list[ClientConfig]:
     digests = [c.token_sha256 for c in merged]
     if len(set(names)) != len(names):
         raise ValueError("client names must be unique")
+    folders = [n.replace(":", "_").casefold() for n in names]
+    if len(set(folders)) != len(folders):
+        raise ValueError("client names must differ in more than case and ':' versus '_' (one workspace folder each)")
     if len(set(digests)) != len(digests):
         raise ValueError("every client needs its own token")
     return merged
@@ -177,8 +180,11 @@ def iter_strings(value: Any, key: str = ""):
 def iter_pids(value: Any):
     if isinstance(value, dict):
         for k, v in value.items():
-            if k in _PID_KEYS and isinstance(v, int) and not isinstance(v, bool):
-                yield v
+            if k in _PID_KEYS and v is not None and not isinstance(v, (dict, list, tuple)):
+                try:
+                    yield int(float(str(v).strip()))
+                except ValueError:
+                    raise GuardError("GATEWAY_BAD_PROCESS_ID", f"{k}={v!r} is not a process number") from None
             else:
                 yield from iter_pids(v)
     elif isinstance(value, (list, tuple)):
@@ -192,6 +198,42 @@ class GuardError(ValueError):
         self.code = code
 
 
+def normalize_arguments(arguments: dict | None) -> dict:
+    """@brief Parse JSON-text values the way FastMCP does before validation, so the guards see what the server sees.
+
+    FastMCP turns a top-level string such as '{"process_id": 1}' into an object; without this a client could hide
+    paths and process ids from the guards inside a string. The parsed arguments are what gets forwarded."""
+    out = {}
+    for key, value in (arguments or {}).items():
+        if isinstance(value, str) and value.strip()[:1] in ("{", "["):
+            try:
+                value = json.loads(value)
+            except ValueError:
+                pass
+        out[key] = value
+    return out
+
+
+_PATHLIKE = re.compile(r"[\\/]|^\s*(?:~|%[^%]+%|\$|[A-Za-z]:|\.\.)")
+_UNCHECKED_KEYS = {"code", "content_base64", "purpose"}  # draft source and free text are not paths
+
+
+def resolve_like_server(text: str, workspace: str) -> str | None:
+    """@brief Absolute path the server would use for this argument (it strips, expands ~ and variables, and resolves
+    relative paths against its working directory, the workspace). None for drive-relative paths such as C:foo."""
+    value = text.strip()
+    if re.match(r"^[A-Za-z]:(?![\\/])", value):
+        return None
+    value = ntpath.expandvars(ntpath.expanduser(value)).replace("/", "\\")
+    if re.match(r"^[A-Za-z]:(?![\\])", value):
+        return None
+    if value.startswith("\\") and not value.startswith("\\\\"):
+        value = ntpath.splitdrive(workspace)[0] + value  # rooted: the workspace drive
+    if not ntpath.isabs(value):
+        value = ntpath.join(workspace, value)
+    return ntpath.normpath(value)
+
+
 def tool_params(arguments: dict) -> dict:
     """@brief Server tools take one Pydantic model argument named params; gateway checks read inside it."""
     inner = arguments.get("params") if isinstance(arguments, dict) else None
@@ -200,9 +242,14 @@ def tool_params(arguments: dict) -> dict:
 
 def check_arguments(name: str, arguments: dict, roots: list[str], owner_of, client: str,
                     leased: dict[int, str] | None = None, max_solidworks: int = 0, pending_launches: int = 0) -> None:
-    """@brief Refuse paths outside the client's roots, foreign process ids and non-receipt launches."""
+    """@brief Refuse paths outside the client's roots, foreign process ids and non-receipt launches.
+
+    roots[0] is the client's workspace, the working directory of its server: relative paths resolve there."""
     for key, text in iter_strings(arguments):
-        if _WINDOWS_ABSOLUTE.match(text) and not path_allowed(text, roots):
+        if key in _UNCHECKED_KEYS or not _PATHLIKE.search(text):
+            continue
+        resolved = resolve_like_server(text, roots[0])
+        if resolved is None or not path_allowed(resolved, roots):
             raise GuardError("GATEWAY_PATH_OUTSIDE_ROOTS",
                              f"{key or 'argument'}={text!r} is outside this client's workspace and allowed roots; "
                              "upload the file with workspace_upload or ask for the root to be allowed")
@@ -285,8 +332,11 @@ class Leases:
                 rows = json.loads(Path(path).read_text(encoding="utf-8"))
             except ValueError:
                 rows = []
-            for row in rows:
-                pid, client, created = int(row["pid"]), str(row["client"]), row.get("create_time")
+            for row in rows if isinstance(rows, list) else []:
+                try:
+                    pid, client, created = int(row["pid"]), str(row["client"]), row.get("create_time")
+                except (KeyError, TypeError, ValueError):
+                    continue
                 now = self._create_time(pid)
                 if now is not None and created is not None and abs(now - float(created)) < 1.0:
                     self._owner[pid], self._created[pid] = client, float(created)
@@ -418,6 +468,7 @@ class Child:
         self.error: str | None = None
         self.rebind_checked = False
         self.rebind: dict | None = None
+        self.bound_pid: int | None = None  # SOLIDWORKS process this server is bound to, as seen by the gateway
         self._ready = anyio.Event()
         self._stop = anyio.Event()
         self.done = anyio.Event()
@@ -585,7 +636,10 @@ class Gateway:
         return [*self.tools_cache, *gateway_tool_definitions()]
 
     async def call_tool(self, client: ClientConfig, name: str, arguments: dict) -> types.CallToolResult:
-        arguments = arguments or {}
+        arguments = normalize_arguments(arguments)
+        if name == "solidworks_connect":
+            # The gateway reads the bound process from the answer: always JSON, whatever the client asked for.
+            arguments = {**arguments, "params": {**tool_params(arguments), "response_format": "json"}}
         try:
             if name in GATEWAY_TOOLS:  # file and process I/O: off the event loop
                 return _json_result(await anyio.to_thread.run_sync(self.gateway_tool, client, name, arguments))
@@ -607,6 +661,17 @@ class Gateway:
                     async with child.lock:
                         if not child.rebind_checked:
                             await self._rebind(client, child, session, name)
+                        if child.bound_pid is not None and self.leases.snapshot().get(child.bound_pid) != client.name:
+                            # The process ended (or its number now belongs to someone else): drop the binding.
+                            gone = child.bound_pid
+                            child.bound_pid = None
+                            if name == "solidworks_connect":
+                                pass  # the connect itself binds the server anew (launch or own process)
+                            else:
+                                child.stop()
+                                raise GuardError("GATEWAY_PROCESS_GONE",
+                                                 f"your SOLIDWORKS process {gone} is no longer running; start a new one "
+                                                 "with solidworks_connect(launch_new_instance=true, ...)")
                         child.last_used = time.monotonic()
                         result = await child.call(name, arguments)
                         child.last_used = time.monotonic()
@@ -615,6 +680,7 @@ class Gateway:
                         if pid is not None:
                             try:
                                 self.leases.claim(pid, client.name)
+                                child.bound_pid = pid
                             except GuardError:
                                 # The child is now bound to another client's process: stop it, the next call starts unbound.
                                 child.stop()
@@ -629,6 +695,8 @@ class Gateway:
         exited = exited_pid_from_result(name, result)
         if exited is not None:
             self.leases.release(exited)
+            if child.bound_pid == exited:
+                child.bound_pid = None
         return _annotate(result, self.node_name(), client.name)
 
     async def _rebind(self, client: ClientConfig, child: Child, session: ClientSession, name: str) -> None:
@@ -639,9 +707,11 @@ class Gateway:
         if pid is None or name == "solidworks_connect":
             return
         try:
-            result = await child.call("solidworks_connect", {"params": {"process_id": pid}})
+            result = await child.call("solidworks_connect", {"params": {"process_id": pid, "response_format": "json"}})
             ok = not result.isError and bound_pid_from_result(result) == pid
             child.rebind = {"process_id": pid, "ok": ok}
+            if ok:
+                child.bound_pid = pid
         except Exception as exc:  # noqa: BLE001 - the forwarded call reports the binding state itself
             child.rebind = {"process_id": pid, "ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
@@ -656,9 +726,9 @@ class Gateway:
                     "client": client.name, "workspace": workspace, "uptime_seconds": round(time.time() - self.started),
                     "your_process_id": self.leases.of_client(client.name),
                     "your_server_rebound": getattr(self.children.get(client.name), "rebind", None),
-                    "solidworks_processes": solidworks_processes(self.leases.snapshot(), client.name),
-                    "active_clients": sorted(n for n, c in list(self.children.items()) if not c.stopping),
-                    "max_solidworks": self.config.max_solidworks or None, "clients_error": self.clients_error,
+                    "solidworks_processes": _private_processes(solidworks_processes(self.leases.snapshot(), client.name)),
+                    "active_clients": sum(1 for c in list(self.children.values()) if not c.stopping),
+                    "max_solidworks": self.config.max_solidworks or None, "clients_file_ok": self.clients_error is None,
                     "drafts_allowed": client.allow_drafts}
         if name == "workspace_list":
             sub = _safe_relative(args.get("subdir", ""))
@@ -724,9 +794,13 @@ class Gateway:
 
 
 def _safe_relative(text: str) -> str:
-    rel = str(text or "").replace("/", "\\").strip("\\")
-    if _WINDOWS_ABSOLUTE.match(str(text or "")) or any(part in ("..", "") for part in rel.split("\\") if rel):
-        raise GuardError("GATEWAY_BAD_NAME", f"{text!r} must be a relative path inside the workspace without '..'")
+    raw = str(text or "")
+    rel = raw.replace("/", "\\").strip("\\")
+    parts = rel.split("\\") if rel else []
+    if (_WINDOWS_ABSOLUTE.match(raw) or ":" in raw or raw.startswith(("\\", "/"))
+            or any(part.strip(" .") == "" for part in parts)):
+        raise GuardError("GATEWAY_BAD_NAME", f"{text!r} must be a relative path inside the workspace "
+                         "(no drive, ':', '..' or empty parts)")
     return rel
 
 
@@ -756,6 +830,13 @@ def solidworks_processes(leases: dict[int, str], caller: str) -> list[dict]:
             owner = leases.get(pid)
             rows.append({"process_id": pid, "owner": "you" if owner == caller else ("other_client" if owner else "not_leased")})
     return rows
+
+
+def _private_processes(rows: list[dict]) -> dict:
+    """@brief A client sees its own SOLIDWORKS process; of the others only how many there are."""
+    return {"yours": [r["process_id"] for r in rows if r["owner"] == "you"],
+            "other_clients": sum(r["owner"] == "other_client" for r in rows),
+            "not_through_gateway": sum(r["owner"] == "not_leased" for r in rows)}
 
 
 def _json_result(payload: dict, is_error: bool = False) -> types.CallToolResult:

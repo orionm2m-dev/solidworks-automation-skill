@@ -222,6 +222,46 @@ def test_changed_client_entry_restarts_its_server(tmp_path):
     assert child.stopped and gw.client_for("Bearer tok-pa").allow_drafts is True
 
 
+def test_guards_see_what_the_server_sees():
+    import os
+    ws = "C:\\work\\alice"
+    roots = [ws]
+    owner = {111: "bob"}.get
+    os.environ.setdefault("USERPROFILE", "C:\\Users\\someone")
+    # JSON text is parsed by FastMCP before validation: the guards must parse it too
+    hidden = g.normalize_arguments({"params": '{"process_id": 111}'})
+    with pytest.raises(g.GuardError) as e:
+        g.check_arguments("solidworks_connect", hidden, roots, owner, "alice")
+    assert e.value.code == "GATEWAY_PROCESS_OWNED_BY_OTHER_CLIENT"
+    with pytest.raises(g.GuardError) as e:  # numbers as text are coerced by the server
+        g.check_arguments("solidworks_exit_empty_session", {"params": {"process_id": "111"}}, roots, owner, "alice")
+    assert e.value.code == "GATEWAY_PROCESS_OWNED_BY_OTHER_CLIENT"
+    for path in ["..\\bob\\x.SLDPRT", "..", "\\Windows\\win.ini", "C:win.ini", "  C:\\Windows\\win.ini",
+                 "//server/share/x", "~\\x", "%USERPROFILE%\\x", "sub\\..\\..\\bob\\x"]:
+        with pytest.raises(g.GuardError) as e:
+            g.check_arguments("solidworks_open_document", {"params": {"path": path}}, roots, owner, "alice")
+        assert e.value.code == "GATEWAY_PATH_OUTSIDE_ROOTS", path
+    for path in ["part.SLDPRT", "sub/x.step", "C:\\work\\alice\\a.SLDASM", "M3/M4"]:
+        g.check_arguments("solidworks_open_document", {"params": {"path": path}}, roots, owner, "alice")
+    g.check_arguments("solidworks_run_draft", {"params": {"code": "open('C:\\\\x')", "purpose": "see C:\\x"}}, roots, owner, "alice")
+
+
+def test_workspace_names_and_client_folders():
+    for bad in ("C:..\\x", "a:b", "\\\\s\\x", "/x", "a/ /b", "a/./b"):
+        with pytest.raises(g.GuardError):
+            g._safe_relative(bad)
+    with pytest.raises(ValueError):
+        g.merge_clients(g.parse_clients([{"name": "pc:a", "token_sha256": "1" * 64},
+                                         {"name": "PC_a", "token_sha256": "2" * 64}]))
+
+
+def test_leases_skip_bad_rows(tmp_path):
+    path = tmp_path / "leases.json"
+    path.write_text(json.dumps([{"pid": "x"}, {"client": "a"}, 7, {"pid": 10, "client": "alice", "create_time": 1.0}]))
+    leases = g.Leases(str(path), create_time=lambda pid: 1.0)
+    assert leases.owner_of(10) == "alice"
+
+
 def test_safe_relative_names():
     assert g._safe_relative("a/b.step") == "a\\b.step"
     for bad in ("..\\x", "a\\..\\b", "C:\\x", "\\\\s\\x"):
@@ -371,6 +411,19 @@ def test_stopped_or_crashed_server_ends_the_call_and_the_next_call_gets_a_new_on
     crashed = asyncio.run(_session_calls(url, "tok-a", [("crash", {}), ("whoami", {})]))
     assert crashed[1][0] is True and crashed[1][1]["error_code"] == "GATEWAY_SERVER_STOPPED"
     assert crashed[2][1]["child_pid"] not in (first, None)
+
+
+@pytest.mark.skipif(not WIN, reason="workspace paths are Windows paths")
+def test_binding_to_an_ended_process_is_dropped(running_gateway):
+    gw, url = running_gateway
+    launch = {"params": {"launch_new_instance": True, "launch_mode": "executable",
+                         "startup_receipt_path": str(Path(gw.config.workspace_root, "alice", "r.json"))}}
+    asyncio.run(_session_calls(url, "tok-a", [("solidworks_connect", launch)]))
+    assert gw.children["alice"].bound_pid == 4242
+    gw.leases._create_time = lambda pid: None  # SOLIDWORKS 4242 ended (or the number went to another process)
+    after = asyncio.run(_session_calls(url, "tok-a", [("whoami", {}), ("whoami", {})]))
+    assert after[1][0] is True and after[1][1]["error_code"] == "GATEWAY_PROCESS_GONE"
+    assert after[2][0] is False and gw.leases.of_client("alice") is None
 
 
 @pytest.mark.skipif(not WIN, reason="Windows Job Objects")
