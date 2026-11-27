@@ -71,18 +71,39 @@ def test_execute_passes_context_and_collects_logs(tmp_path):
     seen = []
     logs = []
     result = d.execute(_request(tmp_path, code, {"title": "Part1", "path": ""}, {"w": 3}),
-                       lambda pid: seen.append(pid) or FakeSw(FakeModel()), logs)
+                       lambda pid: seen.append(pid) or FakeSw(FakeModel()), logs.append)
     assert seen == [4242] and result["status"] == "ok"
     assert result["result"] == {"dx_mm": 20.0, "mm": 0.005, "pid": 4242}
-    assert logs == ["width 3", "printed line"]
+    assert logs == ["printed line", "width 3"]  # in the order the draft wrote them
 
 
 def test_execute_refuses_a_changed_document_and_wraps_plain_values(tmp_path):
     logs = []
-    changed = d.execute(_request(tmp_path, GOOD, {"title": "Part1", "path": ""}), lambda pid: FakeSw(FakeModel("Part2")), logs)
+    changed = d.execute(_request(tmp_path, GOOD, {"title": "Part1", "path": ""}), lambda pid: FakeSw(FakeModel("Part2")), logs.append)
     assert changed["error_code"] == "DRAFT_DOCUMENT_CHANGED"
-    plain = d.execute(_request(tmp_path, "def run(ctx):\n    return 7\n"), lambda pid: FakeSw(None), logs)
+    plain = d.execute(_request(tmp_path, "def run(ctx):\n    return 7\n"), lambda pid: FakeSw(None))
     assert plain == {"status": "ok", "result": {"value": 7}}
+
+
+def test_output_survives_a_failing_draft_and_dataclasses_work(tmp_path):
+    logs = []
+    failing = "def run(ctx):\n    print('before the error')\n    ctx.log('step', 1)\n    raise RuntimeError('boom')\n"
+    with pytest.raises(RuntimeError):
+        d.execute(_request(tmp_path, failing), lambda pid: FakeSw(None), logs.append)
+    assert logs == ["before the error", "step 1"]
+    dataclass_draft = ("from __future__ import annotations\nfrom dataclasses import dataclass\n\n"
+                       "@dataclass\nclass Box:\n    w: float\n\n"
+                       "def run(ctx):\n    return {'w': Box(2.5).w}\n")
+    assert d.execute(_request(tmp_path, dataclass_draft), lambda pid: FakeSw(None))["result"] == {"w": 2.5}
+
+
+def test_bom_and_nul_in_sources(tmp_path):
+    path = tmp_path / "bom.py"
+    path.write_bytes(b"\xef\xbb\xbf" + GOOD.encode())
+    assert d.load_source(None, str(path)) == GOOD
+    with pytest.raises(d.DraftError) as e:
+        d.load_source("def run(ctx):\n    return {}\x00\n", None)
+    assert e.value.code == "DRAFT_SYNTAX_ERROR"
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="the runner attaches through the Windows ROT")

@@ -61,14 +61,17 @@ def load_source(code: str | None, draft_path: str | None) -> str:
         path = Path(draft_path)
         if path.suffix.lower() != ".py" or not path.is_file():
             raise DraftError("DRAFT_SOURCE_REQUIRED", f"{draft_path} is not an existing .py file")
-        code = path.read_text(encoding="utf-8")
+        code = path.read_text(encoding="utf-8-sig")
     assert code is not None
+    code = code.lstrip("\ufeff")
     if len(code.encode("utf-8")) > MAX_CODE_BYTES:
         raise DraftError("DRAFT_TOO_LARGE", f"draft source over {MAX_CODE_BYTES} bytes; split it or ask for a tool")
     try:
         compile(code, "<draft>", "exec")
     except SyntaxError as exc:
         raise DraftError("DRAFT_SYNTAX_ERROR", f"line {exc.lineno}: {exc.msg}") from exc
+    except ValueError as exc:  # NUL bytes before Python 3.12
+        raise DraftError("DRAFT_SYNTAX_ERROR", str(exc)) from exc
     if "def run(" not in code:
         raise DraftError("DRAFT_NO_RUN", "the draft must define run(ctx) and return a dict")
     return code
@@ -94,40 +97,91 @@ def journal(row: dict, code: str, base: Path | None = None) -> str:
     return sha[:16]
 
 
+def _kill_on_close_job(proc: subprocess.Popen):
+    """Job Object owned by this server: the draft (and anything it starts) ends when the server ends or is killed."""
+    if os.name != "nt":
+        return None
+    try:
+        import win32api
+        import win32con
+        import win32job
+
+        job = win32job.CreateJobObject(None, "")
+        info = win32job.QueryInformationJobObject(job, win32job.JobObjectExtendedLimitInformation)
+        info["BasicLimitInformation"]["LimitFlags"] |= win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        win32job.SetInformationJobObject(job, win32job.JobObjectExtendedLimitInformation, info)
+        handle = win32api.OpenProcess(win32con.PROCESS_SET_QUOTA | win32con.PROCESS_TERMINATE, False, proc.pid)
+        win32job.AssignProcessToJobObject(job, handle)
+        win32api.CloseHandle(handle)
+        return job
+    except Exception:  # noqa: BLE001 - the timeout below still stops the runner itself
+        return None
+
+
+def _read_log(path: Path) -> list[str]:
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    return [line for line in lines if line.strip()][-200:]
+
+
 def run_draft(code: str, *, process_id: int, params: dict, timeout_seconds: float, document: dict | None,
               python: str | None = None, base: Path | None = None) -> dict:
-    """Server side: run the draft in a child process attached to process_id; returns the runner result."""
+    """Server side: run the draft in a child process attached to process_id; returns the runner result.
+
+    The runner has no stdin (the server's stdin is the MCP pipe), lives in a kill-on-close Job Object of this server,
+    writes its output and ctx.log to a file that is read back whatever the outcome (ok, error, timeout, crash)."""
     base = base or drafts_dir()
     (base / "tmp").mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=base / "tmp") as tmp:
-        request = Path(tmp) / "request.json"
-        result_path = Path(tmp) / "result.json"
-        (Path(tmp) / "draft.py").write_text(code, encoding="utf-8")
+        folder = Path(tmp)
+        request, result_path, log_path = folder / "request.json", folder / "result.json", folder / "log.txt"
+        (folder / "draft.py").write_text(code, encoding="utf-8")
         request.write_text(json.dumps({"process_id": process_id, "params": params, "document": document,
-                                       "draft": str(Path(tmp) / "draft.py"), "result": str(result_path)},
-                                      ensure_ascii=False), encoding="utf-8")
+                                       "draft": str(folder / "draft.py"), "result": str(result_path),
+                                       "log": str(log_path)}, ensure_ascii=False), encoding="utf-8")
         env = dict(os.environ, PYTHONPATH=str(ROOT), PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
         started = time.monotonic()
-        proc = subprocess.Popen([python or sys.executable, "-m", "scripts.sw_drafts", "--runner", str(request)],
-                                cwd=str(ROOT), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        try:
-            output, _ = proc.communicate(timeout=timeout_seconds)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            output, _ = proc.communicate(timeout=30)
-            return {"status": "error", "error_code": "DRAFT_TIMEOUT",
-                    "message": f"draft did not finish in {timeout_seconds:.0f} s and was stopped; SOLIDWORKS may still "
-                               "be busy with the last API call — check it with solidworks_recover before going on",
-                    "runner_output": output.decode("utf-8", "replace")[-2000:]}
+        with open(folder / "runner.out", "wb") as out:
+            proc = subprocess.Popen([python or sys.executable, "-m", "scripts.sw_drafts", "--runner", str(request)],
+                                    cwd=str(ROOT), env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            job = _kill_on_close_job(proc)
+            timed_out = False
+            try:
+                proc.wait(timeout=timeout_seconds)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                if job is not None:
+                    import win32job
+
+                    win32job.TerminateJobObject(job, 1)
+                proc.kill()
+                try:
+                    proc.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    pass
+            finally:
+                if job is not None:
+                    import win32api
+
+                    win32api.CloseHandle(job)
         elapsed = round(time.monotonic() - started, 2)
-        if result_path.exists():
+        if timed_out:
+            result = {"status": "error", "error_code": "DRAFT_TIMEOUT",
+                      "message": f"draft did not finish in {timeout_seconds:.0f} s and was stopped; SOLIDWORKS may "
+                                 "still be busy with the last API call — check it with solidworks_recover before going on"}
+        elif result_path.exists():
             result = json.loads(result_path.read_text(encoding="utf-8"))
         else:
             result = {"status": "error", "error_code": "DRAFT_RUNNER_FAILED",
                       "message": f"runner exited with code {proc.returncode} without a result"}
+        logs = _read_log(log_path)
+        if logs:
+            result["log"] = logs
         result["elapsed_seconds"] = elapsed
-        tail = output.decode("utf-8", "replace").strip()
+        tail = (folder / "runner.out").read_bytes().decode("utf-8", "replace").strip()
         if tail:
             result["runner_output"] = tail[-2000:]
         return result
@@ -135,11 +189,23 @@ def run_draft(code: str, *, process_id: int, params: dict, timeout_seconds: floa
 
 # ---------------------------------------------------------------- runner (child process)
 
-def _make_ctx(sw, model, request: dict, logs: list[str]):
+class _LineLog(io.TextIOBase):
+    """ctx.log and print() of the draft, written through to the log file so nothing is lost on errors or timeouts."""
+
+    def __init__(self, handle):
+        self.handle = handle
+
+    def write(self, text: str) -> int:
+        self.handle.write(text)
+        self.handle.flush()
+        return len(text)
+
+
+def _make_ctx(sw, model, request: dict, log_line):
     from scripts.sw_connect import get_com_member
 
     def log(*parts):
-        logs.append(" ".join(str(p) for p in parts))
+        log_line(" ".join(str(p) for p in parts))
 
     return SimpleNamespace(sw=sw, model=model, params=dict(request.get("params") or {}),
                            mm=lambda v: float(v) / 1000.0, deg=lambda v: math.radians(float(v)),
@@ -147,10 +213,13 @@ def _make_ctx(sw, model, request: dict, logs: list[str]):
                            process_id=int(request["process_id"]))
 
 
-def execute(request: dict, connect, logs: list[str]) -> dict:
-    """Attach, check the document, import the draft and call run(ctx). connect(pid) -> sw (injected for tests)."""
+def execute(request: dict, connect, log_line=None) -> dict:
+    """Attach, check the document, import the draft and call run(ctx). connect(pid) -> sw (injected for tests);
+    log_line(text) receives ctx.log lines and the draft's printed output."""
     from scripts.sw_connect import get_com_member
 
+    lines: list[str] = []
+    log_line = log_line or lines.append
     sw = connect(int(request["process_id"]))
     model = get_com_member(sw, "ActiveDoc")
     expected = request.get("document")
@@ -163,37 +232,59 @@ def execute(request: dict, connect, logs: list[str]) -> dict:
                     "message": f"active document is {title!r}, the call checked {expected.get('title')!r}"}
     spec = importlib.util.spec_from_file_location("solidworks_draft", request["draft"])
     module = importlib.util.module_from_spec(spec)
-    captured = io.StringIO()
-    with contextlib.redirect_stdout(captured):
-        spec.loader.exec_module(module)
-        run = getattr(module, "run", None)
-        if not callable(run):
-            return {"status": "error", "error_code": "DRAFT_NO_RUN", "message": "run(ctx) not defined"}
-        value = run(_make_ctx(sw, model, request, logs))
-    if captured.getvalue().strip():
-        logs.append(captured.getvalue().strip()[-4000:])
+    sys.modules["solidworks_draft"] = module  # dataclasses and typing resolve names through sys.modules
+
+    class _Printed(io.TextIOBase):
+        def __init__(self):
+            self.pending = ""
+
+        def write(self, text):
+            self.pending += text
+            while "\n" in self.pending:
+                line, self.pending = self.pending.split("\n", 1)
+                log_line(line)
+            return len(text)
+
+    printed = _Printed()
+    try:
+        with contextlib.redirect_stdout(printed):
+            spec.loader.exec_module(module)
+            run = getattr(module, "run", None)
+            if not callable(run):
+                return {"status": "error", "error_code": "DRAFT_NO_RUN", "message": "run(ctx) not defined"}
+            value = run(_make_ctx(sw, model, request, log_line))
+    finally:
+        if printed.pending.strip():
+            log_line(printed.pending)
+        sys.modules.pop("solidworks_draft", None)
     if value is None:
         value = {}
     if not isinstance(value, dict):
         value = {"value": value}
-    return {"status": "ok", "result": json.loads(json.dumps(value, ensure_ascii=False, default=str))}
+    result = {"status": "ok", "result": json.loads(json.dumps(value, ensure_ascii=False, default=str))}
+    if lines:
+        result["log"] = lines[-200:]
+    return result
 
 
 def _runner_main(request_path: str) -> int:
     request = json.loads(Path(request_path).read_text(encoding="utf-8"))
-    logs: list[str] = []
-    try:
-        import pythoncom
+    sys.stdin = io.StringIO("")  # never the server's MCP pipe
+    with open(request["log"], "a", encoding="utf-8") as log_file:
+        def log_line(text: str) -> None:
+            log_file.write(str(text).rstrip("\n") + "\n")
+            log_file.flush()
 
-        pythoncom.CoInitialize()
-        from scripts.sw_connect import _connect_process
+        try:
+            import pythoncom
 
-        result = execute(request, lambda pid: _connect_process(pid, allow_aliases=False)[0], logs)
-    except Exception as exc:  # noqa: BLE001 - the draft's own error goes back to the caller
-        result = {"status": "error", "error_code": "DRAFT_FAILED", "message": f"{type(exc).__name__}: {exc}",
-                  "traceback": traceback.format_exc()[-4000:]}
-    if logs:
-        result["log"] = logs[-200:]
+            pythoncom.CoInitialize()
+            from scripts.sw_connect import _connect_process
+
+            result = execute(request, lambda pid: _connect_process(pid, allow_aliases=False)[0], log_line)
+        except Exception as exc:  # noqa: BLE001 - the draft's own error goes back to the caller
+            result = {"status": "error", "error_code": "DRAFT_FAILED", "message": f"{type(exc).__name__}: {exc}",
+                      "traceback": traceback.format_exc()[-4000:]}
     Path(request["result"]).write_text(json.dumps(result, ensure_ascii=False, default=str), encoding="utf-8")
     return 0
 
