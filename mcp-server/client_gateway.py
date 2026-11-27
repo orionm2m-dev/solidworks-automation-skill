@@ -469,6 +469,7 @@ class Child:
         self.rebind_checked = False
         self.rebind: dict | None = None
         self.bound_pid: int | None = None  # SOLIDWORKS process this server is bound to, as seen by the gateway
+        self.retire = False  # client settings changed: replaced by a new server once the call in flight is done
         self._ready = anyio.Event()
         self._stop = anyio.Event()
         self.done = anyio.Event()
@@ -579,8 +580,14 @@ class Gateway:
         self._clients_stamp = stamp
         self.clients_error = None
         for old in self.config.clients:
-            # Revoked, re-keyed or changed (roots, drafts): the server process restarts with the new settings.
-            if old not in clients and old.name in self.children:
+            child = self.children.get(old.name)
+            if old in clients or child is None:
+                continue
+            kept_token = any(c.name == old.name and c.token_sha256 == old.token_sha256 for c in clients)
+            if kept_token and child.lock.locked():
+                # Settings changed (roots, drafts) during a call: let that call finish, new calls get a new server.
+                child.retire = True
+            else:  # revoked or re-keyed: at once
                 self.children.pop(old.name).stop()
         self.config.clients = clients
 
@@ -607,12 +614,20 @@ class Gateway:
 
     async def child(self, client: ClientConfig) -> Child:
         current = self.children.get(client.name)
+        if current is not None and current.retire and not current.stopping:
+            assert self._tg is not None
+            self._tg.start_soon(self._stop_when_idle, current)
+            current = None
         if current is None or current.stopping:
             current = Child(client, self._params(client))
             self.children[client.name] = current
             assert self._tg is not None
             self._tg.start_soon(current.run)
         return current
+
+    async def _stop_when_idle(self, child: "Child") -> None:
+        async with child.lock:
+            child.stop()
 
     async def reap_idle(self) -> None:
         while True:

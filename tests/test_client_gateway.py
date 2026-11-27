@@ -185,6 +185,35 @@ def test_leases_drop_ended_processes():
     assert leases.snapshot() == {} and leases.of_client("alice") is None
 
 
+def test_settings_change_during_a_call_waits_for_it(tmp_path):
+    clients = tmp_path / "clients.json"
+    _write_clients(clients, [("pc:a", "tok-pa")])
+    cfg = config(tmp_path)
+    cfg.clients_file = str(clients)
+    gw = g.Gateway(cfg)
+
+    class BusyChild:
+        stopped = retire = False
+
+        class lock:
+            @staticmethod
+            def locked():
+                return True
+
+        def stop(self):
+            self.stopped = True
+
+    child = BusyChild()
+    gw.children["pc:a"] = child
+    clients.write_text(json.dumps({"clients": [{"name": "pc:a", "token_sha256": g.token_digest("tok-pa"),
+                                                "allow_drafts": True}]}), encoding="utf-8")
+    gw.refresh_clients(now=time.monotonic() + 10)
+    assert child.retire is True and child.stopped is False  # the draft or call in flight is not cut
+    _write_clients(clients, [])  # revocation does not wait
+    gw.refresh_clients(now=time.monotonic() + 20)
+    assert child.stopped is True and "pc:a" not in gw.children
+
+
 def test_drafts_are_decided_per_client(tmp_path):
     cfg = config(tmp_path)
     cfg.clients[0].allow_drafts = True
@@ -210,6 +239,11 @@ def test_changed_client_entry_restarts_its_server(tmp_path):
 
     class FakeChild:
         stopped = False
+
+        class lock:
+            @staticmethod
+            def locked():
+                return False
 
         def stop(self):
             self.stopped = True
