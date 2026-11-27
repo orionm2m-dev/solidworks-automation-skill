@@ -663,7 +663,7 @@ class Gateway:
             if name == "solidworks_run_draft" and not client.allow_drafts:
                 raise GuardError("GATEWAY_DRAFTS_NOT_ALLOWED",
                                  "draft tools are not enabled for this client on this node; describe the missing tool "
-                                 "to mcp-lead instead of scripting SOLIDWORKS yourself")
+                                 "to the server maintainers instead of scripting SOLIDWORKS yourself")
             launching = name == "solidworks_connect" and bool(tool_params(arguments).get("launch_new_instance"))
             check_arguments(name, arguments, allowed_roots(self.config, client), self.leases.owner_of, client.name,
                             self.leases.snapshot(), self.config.max_solidworks,
