@@ -106,6 +106,12 @@ def _patch_tool(monkeypatch, feature, calls):
         server, "extrude_cut",
         lambda model, ref, depth, **kwargs: calls.append(("cut", depth, kwargs)) or feature,
     )
+    # Cuts go through the either-direction helper (it retries the opposite side when the first finds no material).
+    import scripts.sw_part as sw_part
+    monkeypatch.setattr(
+        sw_part, "extrude_cut_either_direction",
+        lambda model, ref, depth, start_offset=0.0: calls.append(("cut", depth, {"start_offset": start_offset})) or (feature, False),
+    )
     monkeypatch.setattr(
         server, "set_feature_appearance",
         lambda target, color: calls.append(("paint", target.Name, color)) or True,
