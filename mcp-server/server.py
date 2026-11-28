@@ -4637,18 +4637,67 @@ def _exact_sketch_entry(model):
         manager.AddToDB = previous
 
 
-def _feature_box_mm(feature) -> Optional[list]:
-    """特征所属面的包围盒 [xmin, ymin, zmin, xmax, ymax, zmax]（毫米）；读不到时返回 None。"""
+def _feature_face_boxes(feature) -> Tuple[list, list]:
+    """特征所属的面及各面包围盒（米）；读不到时返回两个空列表。"""
     try:
-        boxes = [list(get_com_member(face, "GetBox")) for face in (get_com_member(feature, "GetFaces") or [])]
+        faces = list(get_com_member(feature, "GetFaces") or [])
+        boxes = [list(get_com_member(face, "GetBox")) for face in faces]
     except Exception:
-        return None
-    boxes = [box for box in boxes if len(box) == 6]
+        return [], []
+    return faces, [box for box in boxes if len(box) == 6]
+
+
+def _box_mm(box) -> Optional[list]:
+    """米制包围盒换成毫米；None 原样返回。"""
+    return None if box is None else [round(value * 1000.0, 6) for value in box]
+
+
+def _union_box_mm(boxes) -> Optional[list]:
+    """多个米制包围盒的并集（毫米）；空列表返回 None。"""
     if not boxes:
         return None
-    low = [min(box[i] for box in boxes) for i in range(3)]
-    high = [max(box[i + 3] for box in boxes) for i in range(3)]
-    return [round(value * 1000.0, 6) for value in low + high]
+    return _box_mm([min(box[i] for box in boxes) for i in range(3)] + [max(box[i + 3] for box in boxes) for i in range(3)])
+
+
+def _feature_box_mm(feature) -> Optional[list]:
+    """特征所属面的包围盒 [xmin, ymin, zmin, xmax, ymax, zmax]（毫米）；读不到时返回 None。"""
+    return _union_box_mm(_feature_face_boxes(feature)[1])
+
+
+def _faces_body_box_mm(faces) -> Optional[list]:
+    """这些面所在实体的包围盒（IBody2.GetBodyBox 的并集，毫米）；读不到时返回 None。"""
+    boxes = []
+    for face in faces:
+        try:
+            box = list(get_com_member(get_com_member(face, "GetBody"), "GetBodyBox"))
+        except Exception:
+            continue
+        if len(box) == 6:
+            boxes.append(box)
+    return _union_box_mm(boxes)
+
+
+def _open_sketch_object(model, sketch_ref):
+    """草图上下文里的 ISketch：优先取 sketch() 产出的引用，否则取活动草图；读不到时返回 None。"""
+    sketch_obj = getattr(sketch_ref, "sketch", None)
+    if sketch_obj is not None:
+        return sketch_obj
+    try:
+        return get_com_member(model.SketchManager, "ActiveSketch")
+    except Exception:
+        return None
+
+
+def _sketch_transform_data(sketch_obj) -> Optional[list]:
+    """草图到模型变换的 ArrayData（ModelToSketchTransform 的 Inverse）；读不到时返回 None。"""
+    if sketch_obj is None:
+        return None
+    try:
+        inverse = get_com_member(sketch_obj.ModelToSketchTransform, "Inverse")
+        data = [float(value) for value in list(inverse.ArrayData)]
+    except Exception:
+        return None
+    return data if len(data) >= 13 else None
 
 
 def _model_summary(model) -> Dict[str, Any]:
@@ -7366,10 +7415,22 @@ class SolidWorksSketchAndRevolveInput(ActiveDocumentInput):
     profile_points_mm: List[List[float]] = Field(..., min_length=3, max_length=500,
         description="Closed loop [x, y] or [x, y, bulge] in sketch coordinates, mm; bulge = tan(arc angle / 4), >0 counter-clockwise.")
     axis: Literal["sketch_x", "sketch_y", "points"] = Field(default="sketch_y",
-        description="Revolve axis: the sketch X or Y axis through the sketch origin, or the line through axis_points_mm.")
+        description="Revolve axis: the sketch X or Y axis through the sketch origin, or the line through axis_points_mm. "
+                    "The centerline runs from -X to +X (sketch_x), from -Y to +Y (sketch_y) or from axis_points_mm[0] "
+                    "to axis_points_mm[1]; this order sets the turn direction, see angle_deg.")
     axis_points_mm: Optional[List[List[float]]] = Field(default=None, min_length=2, max_length=2,
-        description="Two points [x, y] (mm) of the axis line, only with axis='points'.")
-    angle_deg: float = Field(default=360.0, gt=0.0, le=360.0)
+        description="Two points [x, y] (mm) of the axis line, only with axis='points'. Their order sets the turn "
+                    "direction when angle_deg < 360: swapping them turns the profile the other way.")
+    angle_deg: float = Field(default=360.0, gt=0.0, le=360.0,
+        description="Revolve angle. Below 360 the profile turns about the centerline by the right-hand rule: thumb "
+                    "from the centerline start to its end, i.e. counter-clockwise when looking from the end back to "
+                    "the start. Seen with the sketch normal pointing at the viewer, a profile on the left of the "
+                    "centerline moves toward the viewer and a profile on the right moves away. Examples: Front Plane, "
+                    "axis='sketch_y', profile at x > 0: from +X toward -Z; Right Plane, axis_points_mm "
+                    "[[0, y], [-5, y]] (model +Z), profile above the axis: from +Y toward -X.")
+    reverse_direction: bool = Field(default=False,
+        description="Turn the profile the other way: the centerline is drawn from its end to its start "
+                    "(axis_mm in the result shows the drawn order). No effect at 360 degrees.")
     cut: bool = Field(default=False, description="Revolved cut instead of a boss.")
     merge: bool = Field(default=True, description="Boss only: False keeps the result as a separate solid body.")
     color: Optional[str] = Field(default=None, min_length=1, description="Optional appearance: preset name or #RRGGBB.")
@@ -7394,21 +7455,30 @@ def solidworks_sketch_and_revolve(params: SolidWorksSketchAndRevolveInput) -> st
     """Draw a closed line/arc profile and a centerline on a plane and revolve the profile about it (boss or cut).
 
     The profile is checked before drawing: it must lie on one side of the axis (touching the axis is allowed).
+    Below 360 degrees the profile turns by the right-hand rule about the centerline taken from its start to its
+    end (axis_mm[0] -> axis_mm[1] in the result); reverse_direction=True draws the centerline the other way round.
+    feature_box_mm is the box of the faces this feature created, each limited to the solid swept by the profile,
+    so faces merged with earlier geometry do not widen it; body_box_mm is the box of the body holding the feature.
+    Below 360 degrees direction_check tells whether those faces lie on the side the rule predicts.
     """
 
     def op():
-        from scripts.sw_revolve import axis_segment, check_profile_side, revolve_feature
+        from scripts.sw_revolve import axis_segment, check_profile_side, revolve_feature, revolve_feature_box, sweep_box
         sw, model = _active_part_required(params)
         profile = _profile_vertices_m(params.profile_points_mm)
         axis_points = [(p[0] / 1000.0, p[1] / 1000.0) for p in params.axis_points_mm] if params.axis_points_mm else None
         p1, p2 = axis_segment(params.axis, profile, axis_points)
+        if params.reverse_direction:
+            p1, p2 = p2, p1
         check_profile_side(profile, p1, p2)
         with sketch(model, params.plane_name) as sketch_ref, _exact_sketch_entry(model):
             sketch_profile(model, profile)
             centerline = model.SketchManager.CreateCenterLine(p1[0], p1[1], 0.0, p2[0], p2[1], 0.0)
             if centerline is None:
                 raise RuntimeError("CreateCenterLine failed")
-        feature = revolve_feature(model, sketch_ref, math.radians(params.angle_deg), cut=params.cut, merge=params.merge)
+            frame = _sketch_transform_data(_open_sketch_object(model, sketch_ref))
+        angle = math.radians(params.angle_deg)
+        feature = revolve_feature(model, sketch_ref, angle, cut=params.cut, merge=params.merge)
         if feature is None:
             return {
                 "status": "error",
@@ -7430,12 +7500,28 @@ def solidworks_sketch_and_revolve(params: SolidWorksSketchAndRevolveInput) -> st
             "axis_mm": [[round(p1[0] * 1000.0, 6), round(p1[1] * 1000.0, 6)], [round(p2[0] * 1000.0, 6), round(p2[1] * 1000.0, 6)]],
             "document": _model_summary(model),
         }
+        if params.reverse_direction:
+            result["reverse_direction"] = True
         if not params.merge and not params.cut:
             result["merged"] = False
         if params.color:
             result["color"] = params.color
             result["appearance_ok"] = bool(set_feature_appearance(feature, params.color))
-        result["feature_box_mm"] = _feature_box_mm(feature)
+        faces, face_boxes = _feature_face_boxes(feature)
+        expected = opposite = None
+        if frame is not None:
+            try:
+                expected = sweep_box(profile, p1, p2, angle, frame)
+                if params.angle_deg < 360.0:
+                    opposite = sweep_box(profile, p2, p1, angle, frame)
+            except (ValueError, ArithmeticError):
+                expected = opposite = None
+        box, source, check = revolve_feature_box(face_boxes, expected, opposite)
+        result["feature_box_mm"] = _box_mm(box)
+        result["feature_box_source"] = source
+        if check is not None:
+            result["direction_check"] = check
+        result["body_box_mm"] = _faces_body_box_mm(faces)
         return result
 
     return _run_locked(op, params.response_format)

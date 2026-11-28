@@ -79,7 +79,7 @@ def check_profile_side(vertices, p1, p2, tolerance=1e-7):
 
 def revolve_feature(model, sketch_ref, angle_rad, cut=False, merge=True):
     """
-    @brief FeatureRevolve2，单方向给定角度；草图内唯一的中心线即旋转轴。
+    @brief FeatureRevolve2，单方向给定角度；草图内唯一的中心线即旋转轴，转向见 sweep_box。
     @return IFeature 或 None。
     """
     _ensure_sketch_selected(model, sketch_ref)
@@ -98,3 +98,144 @@ def revolve_feature(model, sketch_ref, angle_rad, cut=False, merge=True):
         True if cut else bool(merge),
         True, True,         # UseFeatScope, UseAutoSelect
     )
+
+
+def _angle_in_arc(angle, start, sweep, eps=1e-12):
+    """@brief angle 是否落在从 start 起、扫过 sweep（带符号，>0 逆时针）的弧内。"""
+    if sweep >= 0:
+        return (angle - start) % (2.0 * math.pi) <= sweep + eps
+    return (start - angle) % (2.0 * math.pi) <= -sweep + eps
+
+
+def _support(vertices, wx, wy):
+    """@brief 线性函数 wx·x + wy·y 在闭合直线/圆弧轮廓上的最大值（圆弧取精确极值点，不靠采样）。"""
+    best = -math.inf
+    count = len(vertices)
+    norm = math.hypot(wx, wy)
+    for index, (x1, y1, bulge) in enumerate(vertices):
+        best = max(best, wx * x1 + wy * y1)
+        if bulge and norm > 0.0:
+            x2, y2, _next = vertices[(index + 1) % count]
+            cx, cy = profile_arc_center(x1, y1, x2, y2, bulge)
+            if _angle_in_arc(math.atan2(wy, wx), math.atan2(y1 - cy, x1 - cx), 4.0 * math.atan(bulge)):
+                best = max(best, wx * cx + wy * cy + math.hypot(x1 - cx, y1 - cy) * norm)
+    return best
+
+
+def _turn_range(a, b, angle_rad):
+    """@brief a·cos φ + b·sin φ 在 φ ∈ [0, angle_rad] 上的 (最小值, 最大值)。"""
+    values = [a, a * math.cos(angle_rad) + b * math.sin(angle_rad)]
+    radius = math.hypot(a, b)
+    if radius > 0.0:
+        peak = math.atan2(b, a) % (2.0 * math.pi)
+        if peak <= angle_rad + 1e-12:
+            values.append(radius)
+        if (peak + math.pi) % (2.0 * math.pi) <= angle_rad + 1e-12:
+            values.append(-radius)
+    return min(values), max(values)
+
+
+def sketch_frame(array_data, tolerance=1e-6):
+    """
+    @brief 草图到模型的 IMathTransform.ArrayData（ISketch.ModelToSketchTransform 的 Inverse）：
+        [0:3] 草图 X 轴、[3:6] 草图 Y 轴（模型坐标），[9:12] 平移，[12] 比例。
+    @return (origin, x_axis, y_axis, scale)
+    @raise ValueError 数据不全、非有限数或两轴不是正交单位向量。
+    """
+    data = [float(v) for v in list(array_data)[:13]]
+    if len(data) != 13 or not all(math.isfinite(v) for v in data):
+        raise ValueError("sketch transform must have at least 13 finite numbers")
+    x_axis, y_axis, origin = data[0:3], data[3:6], data[9:12]
+    scale = data[12] or 1.0
+    dot = sum(p * q for p, q in zip(x_axis, y_axis))
+    if (abs(math.sqrt(sum(v * v for v in x_axis)) - 1.0) > tolerance
+            or abs(math.sqrt(sum(v * v for v in y_axis)) - 1.0) > tolerance or abs(dot) > tolerance):
+        raise ValueError("sketch transform axes are not orthonormal")
+    return origin, x_axis, y_axis, scale
+
+
+def sweep_box(vertices, p1, p2, angle_rad, array_data):
+    """
+    @brief 轮廓绕中心线 p1→p2 按右手定则（拇指指向 p2）转过 angle_rad 扫出的实体的包围盒，模型坐标，米。
+        与 FeatureRevolve2 单方向、ReverseDir=False 的实测转向一致（右视基准面，轴 [[0, y], [-5, y]]，
+        轮廓在轴上方：从 +Y 转向 -X；交换两点即反向）。轮廓与轴线同在草图平面内，故各坐标的极值可对轮廓精确求出。
+    @param array_data 草图到模型变换的 ArrayData，见 sketch_frame。
+    @return [xmin, ymin, zmin, xmax, ymax, zmax]
+    """
+    origin, x_axis, y_axis, scale = sketch_frame(array_data)
+    (x1, y1), (x2, y2) = p1, p2
+    length = math.hypot(x2 - x1, y2 - y1)
+    ux, uy = (x2 - x1) / length, (y2 - y1) / length
+    side = check_profile_side(vertices, p1, p2)
+    vx, vy = -uy * side, ux * side  # 草图内垂直于轴、指向轮廓一侧
+    axis = [ux * x_axis[i] + uy * y_axis[i] for i in range(3)]
+    radial = [vx * x_axis[i] + vy * y_axis[i] for i in range(3)]
+    turned = [axis[1] * radial[2] - axis[2] * radial[1],
+              axis[2] * radial[0] - axis[0] * radial[2],
+              axis[0] * radial[1] - axis[1] * radial[0]]
+    start = [origin[i] + scale * (x1 * x_axis[i] + y1 * y_axis[i]) for i in range(3)]
+    low, high = [], []
+    for i in range(3):
+        least, most = _turn_range(radial[i], turned[i], angle_rad)
+        # 轮廓点 p：沿轴 h = (p - p1)·u，到轴距离 ρ = (p - p1)·v ≥ 0；坐标 = start + scale·(h·axis + ρ·(转后径向))。
+        hx, hy = axis[i] * ux + most * vx, axis[i] * uy + most * vy
+        high.append(start[i] + scale * (_support(vertices, hx, hy) - hx * x1 - hy * y1))
+        lx, ly = axis[i] * ux + least * vx, axis[i] * uy + least * vy
+        low.append(start[i] - scale * (_support(vertices, -lx, -ly) + lx * x1 + ly * y1))
+    return low + high
+
+
+def _box_tolerance(box):
+    return 2e-5 + 1e-3 * max(box[i + 3] - box[i] for i in range(3))
+
+
+def _contains(outer, inner, tolerance):
+    return all(outer[i] - tolerance <= inner[i] and inner[i + 3] <= outer[i + 3] + tolerance for i in range(3))
+
+
+def _clip(box, limit, tolerance):
+    low = [max(box[i], limit[i]) for i in range(3)]
+    high = [min(box[i + 3], limit[i + 3]) for i in range(3)]
+    if any(low[i] > high[i] + tolerance for i in range(3)):
+        return None
+    for i in range(3):
+        if low[i] > high[i]:
+            low[i] = high[i] = (low[i] + high[i]) / 2.0
+    return low + high
+
+
+def union_box(boxes):
+    """@brief 多个 [xmin, ymin, zmin, xmax, ymax, zmax] 的并集；空列表返回 None。"""
+    boxes = [list(box) for box in boxes if box is not None and len(box) == 6]
+    if not boxes:
+        return None
+    return [min(box[i] for box in boxes) for i in range(3)] + [max(box[i + 3] for box in boxes) for i in range(3)]
+
+
+def revolve_feature_box(face_boxes, sweep, opposite=None):
+    """
+    @brief 旋转特征自身的包围盒：特征所属面（IFeature.GetFaces → IFace2.GetBox）各自裁到扫掠实体盒内再求并。
+        与已有实体合并时，共面/同轴的面会并成一张跨过旧几何的面并归到新特征，只用面盒会得到整块实体的包围盒。
+    @param face_boxes 特征各面的盒，米。
+    @param sweep 按右手定则预期方向的扫掠盒（sweep_box）；None 表示读不到草图变换，退回只用面盒。
+    @param opposite 反方向的扫掠盒；给出时按“完整落在哪个扫掠盒里的面更多”核对实际转向，相同则取预期方向。
+    @return (box, source, direction_check)：source 为 faces_in_sweep / sweep / faces；
+        direction_check 为 matches_rule / opposite_to_rule / undetermined，未核对时为 None。
+    """
+    boxes = [list(box) for box in face_boxes if box is not None and len(box) == 6]
+    if sweep is None:
+        return union_box(boxes), "faces", None
+    target, check = list(sweep), None
+    if opposite is not None:
+        tolerance = _box_tolerance(sweep)
+        expected = sum(_contains(sweep, box, tolerance) for box in boxes)
+        other = sum(_contains(opposite, box, tolerance) for box in boxes)
+        if other > expected:
+            target, check = list(opposite), "opposite_to_rule"
+        else:
+            check = "matches_rule" if expected > other else "undetermined"
+    tolerance = _box_tolerance(target)
+    clipped = [box for box in (_clip(box, target, tolerance) for box in boxes) if box is not None]
+    if clipped:
+        return union_box(clipped), "faces_in_sweep", check
+    return target, "sweep", check
