@@ -25,6 +25,15 @@ _TOP_FIELDS = {"schemaVersion", "modelId", "units", "operation", "solid", "ruled
 _SECTION_FIELDS = {"id", "type", "z", "center", "radius", "majorRadius", "minorRadius", "rotationDeg", "points"}
 _SECTION_TYPES = {"circle", "ellipse", "polygon"}
 _OUTPUTS = {"step", "brep", "stl"}
+# 截面数上限覆盖螺纹、环槽等每个特征需要 3-4 个截面的直纹 Loft（256 个截面约 64 道环槽）。
+# 实际成本由侧面数决定：直纹 Loft 每对相邻截面的每条边生成一个侧面，圆/椭圆按四段弧计 4 条边，
+# 多边形按顶点数计边。侧面上限取原 32 截面上限下的最坏情况（32 个 128 边形，3968 个侧面），
+# 放宽截面数后单次请求的构造、写出与重开成本不超过原先允许的范围。
+# Windows + OCP 7.9.3 实测（构造、STEP/BREP/STL 写出与重开）：256 个圆截面约 4 s、250 MB；
+# 32 个 128 边形约 16 s、450 MB；256 个 128 边形约 120 s、2.1 GB，因此必须限制侧面数。
+MAX_LOFT_SECTIONS = 256
+MAX_LOFT_LATERAL_FACES = 4096
+_ANALYTIC_SECTION_EDGES = 4
 _NATIVE_STDOUT_LOCK = threading.Lock()
 
 
@@ -144,8 +153,18 @@ def _load_request(value: str | Path | dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
-def validate_ocp_loft_request(value: str | Path | dict[str, Any]) -> dict[str, Any]:
-    """@brief 严格校验参数化截面 Loft 请求。"""
+def _check_lateral_faces(section_count: int, edges_per_section: int) -> None:
+    """@brief 侧面数 (截面数-1)×每截面边数 不得超过 MAX_LOFT_LATERAL_FACES。"""
+    lateral_faces = (section_count - 1) * edges_per_section
+    if lateral_faces > MAX_LOFT_LATERAL_FACES:
+        raise ValueError(
+            f"Loft 侧面数 (截面数-1)×每截面边数 = {section_count - 1}×{edges_per_section} = {lateral_faces}，"
+            f"超过上限 {MAX_LOFT_LATERAL_FACES}；请减少截面数或多边形顶点数。"
+        )
+
+
+def validate_ocp_loft_request(value: str | Path | dict[str, Any], *, max_sections: int = MAX_LOFT_SECTIONS) -> dict[str, Any]:
+    """@brief 严格校验参数化截面 Loft 请求；max_sections 供更受限的调用方（如平滑 Loft）收紧截面数。"""
     request = _load_request(value)
     unknown = set(request) - _TOP_FIELDS
     if unknown:
@@ -164,8 +183,8 @@ def validate_ocp_loft_request(value: str | Path | dict[str, Any]) -> dict[str, A
     if not {"step", "brep"}.intersection(outputs):
         raise ValueError("outputs 至少包含 step 或 brep，以便执行持久化 B-Rep 重开验收。")
     sections = request.get("sections")
-    if not isinstance(sections, list) or not 2 <= len(sections) <= 32:
-        raise ValueError("sections 数量必须为 2-32。")
+    if not isinstance(sections, list) or not 2 <= len(sections) <= max_sections:
+        raise ValueError(f"sections 数量必须为 2-{max_sections}。")
     ids: set[str] = set()
     previous_z: float | None = None
     section_family: str | None = None
@@ -208,6 +227,9 @@ def validate_ocp_loft_request(value: str | Path | dict[str, Any]) -> dict[str, A
             points = section.get("points")
             if not isinstance(points, list) or not 3 <= len(points) <= 128:
                 raise ValueError(f"sections[{index}].points 数量必须为 3-128。")
+            if polygon_vertex_count is None:
+                # 各截面顶点数必须相同，首个多边形即可确定侧面数；先于逐截面自交检查拒绝超限请求。
+                _check_lateral_faces(len(sections), len(points))
             normalized = [_point2(point, f"sections[{index}].points") for point in points]
             if len({tuple(point) for point in normalized}) != len(normalized):
                 raise ValueError(f"sections[{index}].points 不能包含重复点。")
@@ -222,6 +244,8 @@ def validate_ocp_loft_request(value: str | Path | dict[str, Any]) -> dict[str, A
         unexpected_for_kind = set(section) - expected
         if unexpected_for_kind:
             raise ValueError(f"sections[{index}] 包含不适用于 {kind} 的字段: {', '.join(sorted(unexpected_for_kind))}")
+    if section_family == "analytic":
+        _check_lateral_faces(len(sections), _ANALYTIC_SECTION_EDGES)
     return request
 
 

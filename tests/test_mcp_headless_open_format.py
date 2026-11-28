@@ -140,6 +140,15 @@ def test_mcp_create_ocp_loft_uses_restricted_backend(tmp_path: Path, monkeypatch
     assert server._automation_loaded is False
 
 
+def test_mcp_ocp_loft_input_describes_backend_section_limits():
+    """@brief OCP Loft 工具 Schema 的截面数与侧面数上限取自后端校验常量。"""
+    from scripts.advanced_geometry_ocp import MAX_LOFT_LATERAL_FACES, MAX_LOFT_SECTIONS
+
+    description = server.CadStudioOcpLoftInput.model_fields["input_path"].description
+    assert f"2-{MAX_LOFT_SECTIONS} sections" in description
+    assert f"at most {MAX_LOFT_LATERAL_FACES} side faces" in description
+
+
 def test_mcp_create_ocp_surface_uses_restricted_backend(tmp_path: Path, monkeypatch):
     """@brief 高级曲面 MCP 工具只调用结构化 OCP 后端。"""
     source = tmp_path / "surface.json"

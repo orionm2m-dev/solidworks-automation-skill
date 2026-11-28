@@ -123,6 +123,16 @@ def test_advanced_surface_json_schema_accepts_smooth_loft() -> None:
     jsonschema.validate(_smooth_loft_request(), schema)
 
 
+def test_smooth_loft_keeps_32_section_limit() -> None:
+    """@brief 直纹 Loft 放宽截面数后，平滑 Loft 仍限 2-32 个截面，与公共 Schema 一致。"""
+    request = _smooth_loft_request()
+    request["sections"] = [{"id": f"s{index}", "type": "circle", "z": index * 2.0, "radius": 10} for index in range(32)]
+    assert validate_surface_request(request)["operation"] == "smooth_loft"
+    request["sections"].append({"id": "s32", "type": "circle", "z": 64.0, "radius": 10})
+    with pytest.raises(ValueError, match="sections 数量必须为 2-32"):
+        validate_surface_request(request)
+
+
 def test_continuity_coplanar_passes_g2_and_orthogonal_fails_g1() -> None:
     """@brief 连续性证据必须区分共面 G2 与 90 度折角。"""
     pytest.importorskip("OCP")

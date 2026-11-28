@@ -40,6 +40,10 @@ except ImportError:
 
 _COMMON_FIELDS = {"schemaVersion", "modelId", "units", "operation", "toleranceMm", "outputs"}
 _OUTPUTS = {"step", "brep", "stl"}
+# 平滑 Loft 用一张 B 样条曲面逼近全部截面，成本随截面数增长快于直纹 Loft（Windows + OCP 7.9.3
+# 实测正弦半径截面的峰值内存：32 个约 230 MB，128 个约 430 MB，256 个约 1.05 GB）；保持原 32 截面
+# 上限，直纹 Loft 的放宽不适用于此。
+MAX_SMOOTH_LOFT_SECTIONS = 32
 
 
 def _now_iso() -> str:
@@ -133,7 +137,7 @@ def validate_surface_request(value: str | Path | dict[str, Any]) -> dict[str, An
             "solid": True, "ruled": True, "toleranceMm": request["toleranceMm"],
             "sections": request.get("sections"), "outputs": request["outputs"],
         }
-        validate_ocp_loft_request(legacy)
+        validate_ocp_loft_request(legacy, max_sections=MAX_SMOOTH_LOFT_SECTIONS)
     elif operation == "sweep":
         _validate_common(request, {"profile", "path"})
         profile = request.get("profile")

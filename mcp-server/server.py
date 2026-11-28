@@ -71,6 +71,7 @@ from document_identity import has_bound_document, verify_bound_document  # noqa:
 
 from scripts.sw_runtime_identity import RuntimeIdentity, RuntimeIdentityError  # noqa: E402
 from scripts.sw_rigid_transform import build_rigid_transform_data  # noqa: E402
+from scripts.advanced_geometry_ocp import MAX_LOFT_LATERAL_FACES, MAX_LOFT_SECTIONS  # noqa: E402
 # scripts.sw_connect 与 scripts.sw_thread_feature 在模块顶层导入 COM 依赖；它们在使用处
 # 延迟导入，保证服务无 pywin32/comtypes 时也能启动并注册全部工具。
 # 输入模型的校验在持锁和 _load_automation_modules 之前执行，不能导入这些模块，否则会
@@ -796,7 +797,11 @@ class CadStudioAdvancedGeometryInput(BaseInput):
 class CadStudioOcpLoftInput(BaseInput):
     """Input for creating a restricted OCP parametric loft."""
 
-    input_path: str = Field(..., min_length=1, description="Absolute OCP Loft 1.0 JSON request path.")
+    input_path: str = Field(..., min_length=1, description=(
+        f"Absolute OCP Loft 1.0 JSON request path; 2-{MAX_LOFT_SECTIONS} sections and at most "
+        f"{MAX_LOFT_LATERAL_FACES} side faces = (sections - 1) x edges per section "
+        "(circle/ellipse 4 edges, polygon its vertex count)."
+    ))
     output_dir: str = Field(..., min_length=1, description="Output directory for versioned STEP/BREP/STL artifacts.")
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
 
