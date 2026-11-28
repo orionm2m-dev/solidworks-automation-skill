@@ -4130,6 +4130,12 @@ class SolidWorksExportInput(ActiveDocumentInput):
     output_path: str = Field(..., min_length=1, description="Absolute output file path.")
     export_format: ExportFormat = Field(..., description="Export format.")
     stl_quality: str = Field(default="fine", description="STL quality: coarse or fine.")
+    mesh_deviation_mm: Optional[float] = Field(
+        default=None, gt=0, le=5, allow_inf_nan=False,
+        description="glb/gltf only: make the tessellation of the document and every resolved component at least this "
+                    "fine (chord deviation, mm) for this export, restored afterwards. SOLIDWORKS refuses values below a "
+                    "size-dependent minimum (about 0.05 mm for a 70 mm part): the finest accepted value is used and "
+                    "reported in mesh_quality. Default: each document's own image quality.")
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
 
 
@@ -8521,28 +8527,49 @@ def solidworks_set_appearance(params: SolidWorksSetAppearanceInput) -> str:
 def solidworks_export_active(params: SolidWorksExportInput) -> str:
     """Export the active SolidWorks document to STEP, STL, IGES, Parasolid, PDF, DXF, or glTF/GLB (keeps appearances).
 
-    glb/gltf: the file carries the document's current display tessellation; the result reports its triangles and
-    vertices, so a coarse mesh is visible before the file is used."""
+    glb/gltf: the file carries the display tessellation; mesh_deviation_mm makes it finer for this export (round bodies
+    otherwise keep each part's own image quality and may come out faceted); the result reports triangles and vertices
+    of the written file, and an empty mesh is an error, never a silent success."""
 
     gltf = params.export_format in (ExportFormat.GLB, ExportFormat.GLTF)
+    if not gltf and params.mesh_deviation_mm is not None:
+        return _result({"status": "error", "error_code": "MESH_OPTIONS_GLTF_ONLY",
+                        "message": "mesh_deviation_mm applies to glb/gltf exports only"}, params.response_format)
 
     def op():
-        from scripts.sw_mesh_quality import glb_mesh_summary, gltf_mesh_summary
+        from scripts.sw_mesh_quality import glb_mesh_summary, gltf_mesh_summary, temporary_mesh_quality
 
         _sw, model = _active_model_required(params)
         output = str(Path(os.path.expandvars(params.output_path)).expanduser().resolve())
         if gltf:
-            success = bool(export_to_gltf(model, params.output_path))
-            result = {"status": "ok" if success else "failed", "success": success, "output_path": output,
-                      "format": params.export_format.value, "document": _model_summary(model)}
-            if success:
+            def written_mesh():
+                if params.export_format == ExportFormat.GLB:
+                    return glb_mesh_summary(output)
+                return gltf_mesh_summary(json.loads(Path(output).read_text(encoding="utf-8")))
+
+            result = {"format": params.export_format.value, "output_path": output}
+            with temporary_mesh_quality(model, params.mesh_deviation_mm) as mesh_quality:
+                success = bool(export_to_gltf(model, params.output_path))
+                mesh = None
                 try:
-                    if params.export_format == ExportFormat.GLB:
-                        result["mesh"] = glb_mesh_summary(output)
-                    else:
-                        result["mesh"] = gltf_mesh_summary(json.loads(Path(output).read_text(encoding="utf-8")))
+                    mesh = written_mesh() if success else None
+                    if mesh is not None and mesh["triangles"] == 0:
+                        # Seen once right after a deviation change: redraw and write the file again before judging.
+                        get_com_member(model, "GraphicsRedraw2")
+                        time.sleep(1.0)
+                        success = bool(export_to_gltf(model, params.output_path))
+                        mesh = written_mesh() if success else None
+                        result["exported_twice_after_empty_mesh"] = True
                 except (OSError, ValueError, KeyError) as exc:
                     result["mesh_error"] = str(exc)
+            result.update(success=success, mesh=mesh, mesh_quality=mesh_quality, document=_model_summary(model))
+            if not success:
+                result["status"] = "failed"
+            elif mesh is not None and mesh["triangles"] == 0:
+                result.update(status="error", error_code="GLB_EMPTY_MESH",
+                              message="the exported file has no triangles; do not use it, export again")
+            else:
+                result["status"] = "ok"
             return result
         exporters = {
             ExportFormat.GLB: lambda: export_to_gltf(model, params.output_path),
