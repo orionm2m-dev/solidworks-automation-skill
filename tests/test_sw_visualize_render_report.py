@@ -1,0 +1,361 @@
+"""Visualize render report: time per phase and decal image files missing on this PC (fakes, no SOLIDWORKS)."""
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from scripts import sw_visualize_render as v  # noqa: E402
+from scripts import sw_visualize_renderer as r  # noqa: E402
+from scripts.sw_cam_feature_sketch import _call_method as call  # noqa: E402
+
+
+class Decal:
+    def __init__(self, image="", hidden=False, mask_type=0, mask=""):
+        self.TextureFilename, self.Hidden, self.MaskType, self.MaskFilename = image, hidden, mask_type, mask
+
+
+class BrokenDecal:
+    Hidden, MaskType, MaskFilename = False, 0, ""
+
+    @property
+    def TextureFilename(self):
+        raise RuntimeError("read failed")
+
+
+class Extension:
+    def __init__(self, decals=(), stored=False, fail=False):
+        self.decals, self.fail = list(decals), fail
+        self.toggles = {v.TOGGLE_STORE_IMAGES_WITH_MODEL: stored, v.TOGGLE_HIDE_ALL_TYPES: False}
+
+    def GetDecals(self):
+        if self.fail:
+            raise RuntimeError("GetDecals failed")
+        return tuple(self.decals) or None
+
+    def GetUserPreferenceToggle(self, toggle, option):
+        assert option == 0
+        return self.toggles[toggle]
+
+    def SetUserPreferenceToggle(self, toggle, option, value):
+        self.toggles[toggle] = value
+        return True
+
+
+class Doc:
+    def __init__(self, path, kind=1, decals=(), components=(), stored=False, fail_decals=False, fail_components=False):
+        self.path, self.kind, self.components, self.fail_components = path, kind, list(components), fail_components
+        self.Extension = Extension(decals, stored, fail_decals)
+
+    def GetPathName(self):
+        return self.path
+
+    def GetType(self):
+        return self.kind
+
+    def GetComponents(self, top_level_only):
+        assert top_level_only is False  # every level: sub-assembly documents and their parts
+        if self.fail_components:
+            raise RuntimeError("GetComponents failed")
+        return tuple(self.components)
+
+
+class Component:
+    def __init__(self, document=None, suppressed=False):
+        self.document, self.suppressed = document, suppressed
+
+    def GetModelDoc2(self):
+        return self.document
+
+    def IsSuppressed(self):
+        return self.suppressed
+
+
+def scan(model, **kwargs):
+    return v.collect_decal_images(model, call, as_material=lambda decal: decal, **kwargs)
+
+
+def test_part_decals_report_missing_image_and_mask_files(tmp_path):
+    (tmp_path / "logo.png").write_bytes(b"png")
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "label.png").write_bytes(b"png")
+    gone, mask = str(tmp_path / "gone" / "badge.png"), str(tmp_path / "gone" / "badge_mask.png")
+    part = Doc(str(tmp_path / "part.SLDPRT"), stored=True, decals=[
+        Decal(str(tmp_path / "logo.png")),
+        Decal("sub\\label.png"),                                       # relative: taken from the part folder
+        Decal(gone), Decal(gone),                                       # one missing file used twice
+        Decal(str(tmp_path / "hidden.png"), hidden=True),               # hidden decal: not rendered, not reported
+        Decal(str(tmp_path / "logo.png"), mask_type=v.DECAL_MASK_IMAGE_FILE, mask=mask),
+        Decal(str(tmp_path / "logo.png"), mask_type=3, mask=str(tmp_path / "stale_mask.png")),  # alpha mask: no file
+        Decal(""),                                                      # no stored path: nothing to check
+    ])
+    result = scan(part)
+    assert result["missing"] == sorted([gone, mask], key=str.casefold)
+    by_path = {(item["path"], item["role"]): item for item in result["images"]}
+    assert by_path[(gone, "image")]["decals"] == 2 and by_path[(gone, "image")]["exists"] is False
+    assert by_path[(mask, "mask")]["exists"] is False
+    assert by_path[("sub\\label.png", "image")]["exists"] is True
+    assert by_path[("sub\\label.png", "image")]["resolved_path"].casefold() == str(tmp_path / "sub" / "label.png").casefold()
+    assert by_path[(str(tmp_path / "hidden.png"), "image")]["hidden_decals"] == 1
+    assert (str(tmp_path / "stale_mask.png"), "mask") not in by_path
+    assert by_path[(str(tmp_path / "logo.png"), "image")]["documents"] == [part.path]
+    assert result["images"][0]["exists"] is False  # missing files listed first
+    s = result["scan"]
+    assert (s["documents_scanned"], s["decals"], s["hidden_decals"], s["errors"], s["truncated"]) == (1, 8, 1, [], False)
+    assert s["documents_with_decals"] == [{"path": part.path, "decals": 8, "images_stored_with_model": True}]
+
+
+def test_assembly_scans_own_and_loaded_component_documents_once(tmp_path):
+    (tmp_path / "ok.png").write_bytes(b"png")
+    asm_missing, sub_missing = str(tmp_path / "asm.png"), str(tmp_path / "sub.png")
+    part = Doc(str(tmp_path / "a.SLDPRT"), decals=[Decal(str(tmp_path / "ok.png"))])
+    lookups = []
+
+    class CountingDoc(Doc):
+        def GetPathName(self):
+            lookups.append(self.path)
+            return self.path
+
+    sub = CountingDoc(str(tmp_path / "sub.SLDASM"), kind=2, decals=[Decal(sub_missing)])
+    plain = Doc(str(tmp_path / "plain.SLDPRT"))
+    asm = Doc(str(tmp_path / "top.SLDASM"), kind=2, decals=[Decal(asm_missing)], components=[
+        Component(part), Component(part), Component(sub), Component(plain),
+        Component(None), Component(None, suppressed=True)])
+    result = scan(asm)
+    assert result["missing"] == sorted([asm_missing, sub_missing], key=str.casefold)
+    s = result["scan"]
+    assert (s["documents_scanned"], s["decals"], s["components_not_loaded"], s["components_suppressed"]) == (4, 3, 1, 1)
+    assert [d["path"] for d in s["documents_with_decals"]] == [asm.path, part.path, sub.path]
+    owner = {item["path"]: item["documents"] for item in result["images"]}
+    assert owner[sub_missing] == [sub.path] and owner[asm_missing] == [asm.path]
+    assert lookups.count(sub.path) == 2  # once for de-duplication, once for the scan
+
+
+def test_scan_never_raises_and_reports_what_failed(tmp_path):
+    missing = str(tmp_path / "x.png")
+    broken = Doc(str(tmp_path / "b.SLDPRT"), fail_decals=True)
+    asm = Doc(str(tmp_path / "top.SLDASM"), kind=2, decals=[BrokenDecal(), Decal(missing)],
+              components=[Component(broken)])
+    result = scan(asm)
+    assert result["missing"] == [missing]
+    errors = result["scan"]["errors"]
+    assert any("GetDecals failed" in e for e in errors) and any("read failed" in e for e in errors)
+
+    asm = Doc(str(tmp_path / "top.SLDASM"), kind=2, decals=[Decal(missing)], fail_components=True)
+    result = scan(asm)
+    assert result["missing"] == [missing] and "GetComponents failed" in result["scan"]["errors"][0]
+
+    def exists(path):
+        raise OSError("network path timed out")
+    result = scan(Doc(str(tmp_path / "p.SLDPRT"), decals=[Decal(missing)]), exists=exists)
+    assert result["missing"] == [missing] and "network path timed out" in result["scan"]["errors"][0]
+
+    class NoModel:
+        def GetType(self):
+            raise RuntimeError("COM gone")
+    result = v.collect_decal_images(NoModel(), call)
+    assert result["missing"] == [] and result["scan"]["errors"]
+
+
+def test_decal_without_render_material_interface_is_read_directly():
+    decal = Decal("C:\\x.png")
+    assert v._render_material(decal) is decal  # QueryInterface unavailable: the decal's own dispatch is used
+
+
+@pytest.mark.parametrize("stored,document,expected", [
+    ("C:\\img\\a.png", "D:\\p\\part.SLDPRT", "C:\\img\\a.png"),
+    ("\\\\server\\share\\a.png", "D:\\p\\part.SLDPRT", "\\\\server\\share\\a.png"),
+    ("a.png", "D:\\p\\part.SLDPRT", "D:\\p\\a.png"),
+    ("img/a.png", "D:\\p\\part.SLDPRT", "D:\\p\\img/a.png"),
+    ("a.png", "", "a.png"),
+])
+def test_relative_decal_paths_resolve_from_the_document_folder(stored, document, expected):
+    assert v._resolve_image_path(stored, document) == expected
+
+
+def test_phase_clock_accumulates_and_records_failed_phases():
+    clock = v.PhaseClock()
+    with clock.phase("a"):
+        time.sleep(0.05)
+    with clock.phase("b"):
+        pass
+    with clock.phase("a"):
+        time.sleep(0.05)
+    with pytest.raises(ValueError):
+        with clock.phase("c"):
+            time.sleep(0.02)
+            raise ValueError("x")
+    time.sleep(0.05)
+    report = clock.report()
+    assert list(report) == ["a", "b", "c", "unaccounted", "total"]
+    assert report["a"] >= 0.09 and report["c"] >= 0.01 and report["unaccounted"] >= 0.04
+    assert report["total"] >= report["a"] + report["b"] + report["c"]
+
+
+class SlowLock:
+    def __init__(self, wait_seconds):
+        self.wait_seconds = wait_seconds
+
+    def __enter__(self):
+        time.sleep(0.2)  # another render holds the PC
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def test_wrapper_reports_queue_wait_and_every_phase(monkeypatch):
+    calls = []
+    monkeypatch.setattr(r, "RenderLock", SlowLock)
+    monkeypatch.setattr(r, "prepare", lambda pid: calls.append("prepare") or [])
+    monkeypatch.setattr(r, "close_own", lambda pid: calls.append("close_own") or [])
+
+    def fake_render(sw, model, *, clock, **kw):
+        with clock.phase("render"):
+            time.sleep(0.05)
+        return {"status": "ok"}
+
+    monkeypatch.setattr(v, "_render", fake_render)
+    report = v.run_visualize_render(object(), object(), process_id=100, queue_wait_seconds=5,
+                                    expected_document_path="C:\\x.SLDPRT", output_dir="C:\\o", job_name="j")
+    t = report["timings_seconds"]
+    assert list(t) == ["render_lock_wait", "stale_renderer_cleanup", "render", "leftover_renderer_cleanup",
+                       "unaccounted", "total"]
+    assert t["render_lock_wait"] >= 0.19 and t["render"] >= 0.04 and t["total"] >= 0.24
+    assert calls == ["prepare", "close_own"] and report["status"] == "ok"
+
+
+def test_failed_render_carries_timings_on_the_exception(monkeypatch):
+    monkeypatch.setattr(r, "RenderLock", SlowLock)
+    monkeypatch.setattr(r, "prepare", lambda pid: [])
+    closed = []
+    monkeypatch.setattr(r, "close_own", lambda pid: closed.append(pid) or [])
+
+    def failing_render(sw, model, *, clock, **kw):
+        with clock.phase("render"):
+            raise r.RendererError("VISUALIZE_TIMEOUT", "render did not finish")
+
+    monkeypatch.setattr(v, "_render", failing_render)
+    with pytest.raises(r.RendererError) as e:
+        v.run_visualize_render(object(), object(), process_id=100, expected_document_path="C:\\x.SLDPRT",
+                               output_dir="C:\\o", job_name="j")
+    assert closed == [100]
+    assert {"render_lock_wait", "render", "leftover_renderer_cleanup", "total"} <= set(e.value.timings_seconds)
+    assert e.value.timings_seconds["render_lock_wait"] >= 0.19
+
+
+# ------------------------------------------------------------------ the whole render path with fakes
+
+class View:
+    def __init__(self):
+        self.perspective, self.Orientation3, self.Scale2, self.Translation3 = False, "front", 1.5, "t0"
+
+    def HasPerspective(self):
+        return self.perspective
+
+    def AddPerspective(self):
+        self.perspective = True
+
+    def RemovePerspective(self):
+        self.perspective = False
+
+
+class ActiveDoc(Doc):
+    def __init__(self, path, **kwargs):
+        super().__init__(path, **kwargs)
+        self.ActiveView = View()
+
+    def GetSaveFlag(self):
+        return False
+
+    def ClearSelection2(self, value):
+        return None
+
+    def ViewZoomtofit2(self):
+        return None
+
+    def GraphicsRedraw2(self):
+        return None
+
+
+class Manager:
+    def __init__(self, image=True):
+        self.image = image
+        self.RenderOptions = SimpleNamespace(JobName="previous", OutputFolder="C:\\before", ImageFormat=0,
+                                             IncludeAlpha=True, Width=640, Height=480, DenoiserEnabled=True,
+                                             TerminationMode=0, FrameCount=5)
+
+    def Render(self):
+        options = self.RenderOptions
+        job = Path(options.OutputFolder) / options.JobName
+        job.mkdir()
+        if self.image:
+            (job / (options.JobName + ".png")).write_bytes(b"image")
+        time.sleep(0.05)
+        return True
+
+
+def _render_setup(tmp_path, monkeypatch, decals, manager):
+    document = tmp_path / "part.SLDPRT"
+    document.write_bytes(b"part")
+    model = ActiveDoc(str(document), decals=decals)
+    sw = SimpleNamespace(ActiveDoc=model, GetProcessID=lambda: 100, IsSame=lambda a, b: 1 if a is b else 0,
+                         GetMathUtility=lambda: SimpleNamespace(CreateTransform=lambda data: "turned"))
+
+    def addin_manager(sw_, call_, state=None):
+        state["loaded_now"] = True
+        return manager
+
+    monkeypatch.setattr(v, "_addin_manager", addin_manager)
+    monkeypatch.setattr(r, "RenderLock", SlowLock)
+    monkeypatch.setattr(r, "prepare", lambda pid: [])
+    monkeypatch.setattr(r, "close_own", lambda pid: [])
+    output = tmp_path / "out"
+    output.mkdir()
+    return sw, model, dict(process_id=100, expected_document_path=str(document), output_dir=str(output),
+                           job_name="hero", timeout_seconds=60)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="CreateTransform input is a Windows VARIANT")
+def test_render_with_missing_decal_image_still_renders_and_warns(tmp_path, monkeypatch):
+    missing = str(tmp_path / "lost" / "sticker.png")
+    manager = Manager()
+    sw, model, args = _render_setup(tmp_path, monkeypatch, [Decal(missing)], manager)
+    report = v.run_visualize_render(sw, model, **args)
+    assert report["status"] == "ok" and report["image_path"].endswith("hero.png")
+    assert report["missing_decal_images"] == [missing]
+    assert report["decal_images"][0]["exists"] is False and report["decal_scan"]["decals"] == 1
+    assert "sticker.png" in report["warnings"][0]
+    assert report["addin_loaded_now"] is True and report["render_seconds"] >= 0.04
+    t = report["timings_seconds"]
+    assert list(t) == ["render_lock_wait", "stale_renderer_cleanup", "document_check", "decal_scan", "addin_load",
+                       "options_setup", "view_setup", "render", "restore", "leftover_renderer_cleanup",
+                       "unaccounted", "total"]
+    assert t["render"] >= 0.04 and t["render_lock_wait"] >= 0.19
+    assert abs(t["total"] - sum(value for key, value in t.items() if key != "total")) <= 0.1
+    # existing behaviour kept: view and render options restored, document untouched
+    assert manager.RenderOptions.JobName == "previous" and manager.RenderOptions.FrameCount == 5
+    assert model.ActiveView.Orientation3 == "front" and model.ActiveView.perspective is False
+    assert report["saved_file_unchanged"] is True and report["restore_errors"] == []
+    for key in ("stale_renderers_closed", "leftover_renderer_closed", "before", "after", "files", "render_returned"):
+        assert key in report
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="CreateTransform input is a Windows VARIANT")
+def test_render_without_decals_has_empty_warning_fields(tmp_path, monkeypatch):
+    sw, model, args = _render_setup(tmp_path, monkeypatch, [], Manager())
+    report = v.run_visualize_render(sw, model, **args)
+    assert report["status"] == "ok" and report["missing_decal_images"] == [] and report["decal_images"] == []
+    assert "warnings" not in report
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="CreateTransform input is a Windows VARIANT")
+def test_render_error_after_setup_keeps_phase_timings(tmp_path, monkeypatch):
+    sw, model, args = _render_setup(tmp_path, monkeypatch, [], Manager(image=False))
+    with pytest.raises(RuntimeError) as e:
+        v.run_visualize_render(sw, model, **args)
+    assert "exactly one nonempty image" in str(e.value)
+    assert {"addin_load", "view_setup", "render", "restore", "total"} <= set(e.value.timings_seconds)

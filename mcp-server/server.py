@@ -4845,6 +4845,9 @@ def _tool_error(exc: Exception, response_format: ResponseFormat = ResponseFormat
             payload["file_load_warnings"] = exc.warnings
         if str(code) in {"SW_DOCUMENT_BUDGET", "SW_DOCUMENT_STATE_UNAVAILABLE", "SW_INSTANCE_NOT_READY", "SW_PROCESS_STATE_UNAVAILABLE", "SW_VERSION_MISMATCH", "SW_INSTANCE_MISMATCH", "SW_PACK_AND_GO_TIMEOUT", "SW_PACK_AND_GO_WORKER_PROTOCOL"}:
             payload["status"] = "blocked"
+    timings = getattr(exc, "timings_seconds", None)
+    if isinstance(timings, dict):
+        payload["timings_seconds"] = timings
     return _result(payload, response_format)
 
 
@@ -18806,17 +18809,29 @@ class SolidWorksVisualizeRenderInput(ActiveDocumentInput):
     annotations={"readOnlyHint": False, "destructiveHint": False,
                  "idempotentHint": False, "openWorldHint": False})
 def solidworks_visualize_render(params: SolidWorksVisualizeRenderInput) -> str:
-    """Render one photorealistic frame of the active saved part/assembly through the official SOLIDWORKS Visualize Add-in API (2025+): blocks until done, uses the document's appearances and scene, sets yaw/pitch/perspective for the frame and restores the view; does not rebuild or save. Requires the SOLIDWORKS Visualize add-in to be loaded. One render at a time per PC; a leftover or orphan Offline Renderer is closed first (it would block every later render), another client's live renderer is reported as VISUALIZE_RENDERER_BUSY, and timeout_seconds bounds the render."""
+    """Render one photorealistic frame of the active saved part/assembly through the official SOLIDWORKS Visualize Add-in API (2025+): blocks until done, uses the document's appearances and scene, sets yaw/pitch/perspective for the frame and restores the view; does not rebuild or save. Requires the SOLIDWORKS Visualize add-in to be loaded. One render at a time per PC; a leftover or orphan Offline Renderer is closed first (it would block every later render), another client's live renderer is reported as VISUALIZE_RENDERER_BUSY, and timeout_seconds bounds the render. timings_seconds shows where the call spent its time (queues, add-in load, view setup, render, restore); missing_decal_images lists decal image files of the document or its loaded components that are not on this PC (the render still runs)."""
+    entered = time.monotonic()
+
     def op():
+        queued = round(time.monotonic() - entered, 2)
         if type(_selected_process_id) is not int or _selected_process_id != params.process_id:
             raise ValueError("process_id must match the existing selected SOLIDWORKS process")
         if params.expected_document_path is None:
             raise ValueError("expected_document_path is required")
         from scripts.sw_visualize_render import run_visualize_render
         sw, model = _active_model_required(params)
-        result = run_visualize_render(sw, model, **params.model_dump(
-            exclude={"response_format", "expected_document_title"}))
+        try:
+            result = run_visualize_render(sw, model, **params.model_dump(
+                exclude={"response_format", "expected_document_title"}))
+        except Exception as exc:
+            timings = getattr(exc, "timings_seconds", None)
+            if isinstance(timings, dict):
+                exc.timings_seconds = {"server_queue_wait": queued, **timings,
+                                       "tool_total": round(time.monotonic() - entered, 2)}
+            raise
         result["document"] = _model_summary(model)
+        result["timings_seconds"] = {"server_queue_wait": queued, **result.get("timings_seconds", {}),
+                                     "tool_total": round(time.monotonic() - entered, 2)}
         return result
     return _run_locked(op, params.response_format)
 

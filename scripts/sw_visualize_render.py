@@ -5,8 +5,11 @@
 """
 import ctypes
 import math
+import ntpath
+import os
 import re
 import time
+from contextlib import ExitStack, contextmanager
 from itertools import product
 from pathlib import Path
 
@@ -17,6 +20,12 @@ INTERFACES_TLB = "SolidWorks.Visualize.Interfaces.tlb"
 IMAGE_FORMATS = {"jpeg": 0, "bmp": 1, "tiff": 2, "png": 3}       # ImageFormat_e
 IMAGE_SUFFIXES = {"jpeg": (".jpeg", ".jpg"), "bmp": (".bmp",), "tiff": (".tiff", ".tif"), "png": (".png",)}
 TERMINATION_TIME_LIMIT, TERMINATION_QUALITY = 0, 1                 # TerminationMode_e
+
+RENDER_MATERIAL_IID = "{D3BD935B-DFB4-4EDA-B03A-DA4EB2024F3F}"     # IRenderMaterial (sldworks.tlb)
+TOGGLE_STORE_IMAGES_WITH_MODEL = 438                               # swStoreImagesWithModel (document level)
+DECAL_MASK_IMAGE_FILE = 1                                          # IDecal.MaskType: mask from MaskFilename
+DECAL_SCAN_LIMITS = {"documents": 5000, "decals_per_document": 1000, "images": 200,
+                     "documents_listed": 50, "errors": 20}
 
 
 def validate_render_request(output_dir, job_name, width, height, frame_count, image_format, zoom_box_mm):
@@ -46,6 +55,161 @@ def validate_render_request(output_dir, job_name, width, height, frame_count, im
     return job_dir, box
 
 
+class PhaseClock:
+    """Wall time per named phase of one render call; a phase is recorded even when it raises."""
+
+    def __init__(self):
+        self._started = time.monotonic()
+        self._seconds = {}
+
+    @contextmanager
+    def phase(self, name):
+        started = time.monotonic()
+        try:
+            yield
+        finally:
+            self._seconds[name] = self._seconds.get(name, 0.0) + time.monotonic() - started
+
+    def report(self):
+        """Seconds per phase in the order they first ran, the rest of the call as "unaccounted", and "total"."""
+        total = time.monotonic() - self._started
+        result = {name: round(value, 2) for name, value in self._seconds.items()}
+        result["unaccounted"] = round(max(0.0, total - sum(self._seconds.values())), 2)
+        result["total"] = round(total, 2)
+        return result
+
+
+def _as_render_material(decal):
+    """An IDecal object also implements IRenderMaterial, which holds the decal image path (TextureFilename)."""
+    import pythoncom
+    import pywintypes
+    from win32com.client import Dispatch
+    ole = getattr(decal, "_oleobj_", decal)
+    return Dispatch(ole.QueryInterface(pywintypes.IID(RENDER_MATERIAL_IID), pythoncom.IID_IDispatch))
+
+
+def _render_material(decal):
+    try:
+        return _as_render_material(decal)
+    except Exception:  # noqa: BLE001 - the decal's own dispatch is tried next; a failed read is reported there
+        return decal
+
+
+def _resolve_image_path(path, document_path):
+    """Absolute paths as stored; a relative path is taken from the folder of the document that holds the decal."""
+    drive, tail = ntpath.splitdrive(path)
+    if drive and tail.startswith(("\\", "/")):
+        return path
+    folder = ntpath.dirname(document_path or "")
+    return ntpath.join(folder, path) if folder and not drive else path
+
+
+def collect_decal_images(model, call, *, as_material=_render_material, exists=os.path.isfile):
+    """Image files used by the decals of the document and, for an assembly, of its loaded component documents.
+
+    Read-only and never raises: a failed read goes to scan["errors"] and the scan goes on. Returns
+    {"images": [...], "missing": [...], "scan": {...}}; "missing" lists the stored paths of image and mask files
+    that are not on this PC, counting only decals that are not hidden."""
+    limits = DECAL_SCAN_LIMITS
+    scan = {"documents_scanned": 0, "decals": 0, "hidden_decals": 0, "components_not_loaded": 0,
+            "components_suppressed": 0, "documents_with_decals": [], "truncated": False, "errors": []}
+    images, checked = {}, {}
+
+    def error(where, exc):
+        if len(scan["errors"]) < limits["errors"]:
+            scan["errors"].append(f"{where}: {type(exc).__name__}: {exc}")
+
+    def text(value):
+        return value if type(value) is str else ""
+
+    documents = [model]
+    try:
+        if call(model, "GetType") == 2:
+            seen = {text(call(model, "GetPathName")).casefold()}
+            for component in call(model, "GetComponents", False) or ():
+                try:
+                    document = call(component, "GetModelDoc2")
+                    if document is None:  # lightweight or suppressed: its decals cannot be read
+                        if call(component, "IsSuppressed"):
+                            scan["components_suppressed"] += 1
+                        else:
+                            scan["components_not_loaded"] += 1
+                        continue
+                    key = text(call(document, "GetPathName")).casefold()
+                    if key and key in seen:
+                        continue
+                    seen.add(key)
+                    documents.append(document)
+                except Exception as exc:  # noqa: BLE001
+                    error("component", exc)
+    except Exception as exc:  # noqa: BLE001
+        error("components", exc)
+    if len(documents) > limits["documents"]:
+        documents, scan["truncated"] = documents[:limits["documents"]], True
+
+    for document in documents:
+        path = ""
+        try:
+            path = text(call(document, "GetPathName"))
+            extension = document.Extension
+            decals = list(call(extension, "GetDecals") or ())
+        except Exception as exc:  # noqa: BLE001
+            error(path or "document", exc)
+            continue
+        scan["documents_scanned"] += 1
+        if not decals:
+            continue
+        if len(decals) > limits["decals_per_document"]:
+            decals, scan["truncated"] = decals[:limits["decals_per_document"]], True
+        entry = {"path": path, "decals": len(decals)}
+        try:
+            entry["images_stored_with_model"] = bool(
+                call(extension, "GetUserPreferenceToggle", TOGGLE_STORE_IMAGES_WITH_MODEL, 0))
+        except Exception as exc:  # noqa: BLE001
+            error(f"{path}: images stored with model", exc)
+        if len(scan["documents_with_decals"]) < limits["documents_listed"]:
+            scan["documents_with_decals"].append(entry)
+        for decal in decals:
+            scan["decals"] += 1
+            try:
+                hidden = bool(decal.Hidden)
+                scan["hidden_decals"] += hidden
+                files = [("image", text(as_material(decal).TextureFilename))]
+                if decal.MaskType == DECAL_MASK_IMAGE_FILE:
+                    files.append(("mask", text(decal.MaskFilename)))
+            except Exception as exc:  # noqa: BLE001
+                error(f"{path}: decal", exc)
+                continue
+            for role, stored in files:
+                if not stored:
+                    continue
+                resolved = _resolve_image_path(stored, path)
+                key = (resolved.casefold(), role)
+                if key not in images:
+                    if resolved.casefold() not in checked:
+                        try:
+                            checked[resolved.casefold()] = bool(exists(resolved))
+                        except Exception as exc:  # noqa: BLE001
+                            checked[resolved.casefold()] = False
+                            error(resolved, exc)
+                    images[key] = {"path": stored, "role": role, "exists": checked[resolved.casefold()],
+                                   "decals": 0, "hidden_decals": 0, "documents": []}
+                    if resolved != stored:
+                        images[key]["resolved_path"] = resolved
+                image = images[key]
+                image["decals"] += 1
+                image["hidden_decals"] += hidden
+                if path not in image["documents"] and len(image["documents"]) < 10:
+                    image["documents"].append(path)
+
+    listed = sorted(images.values(), key=lambda item: (item["exists"], item["path"].casefold(), item["role"]))
+    missing = sorted({item["path"] for item in listed
+                      if not item["exists"] and item["decals"] > item["hidden_decals"]}, key=str.casefold)
+    if len(listed) > limits["images"]:
+        listed, scan["truncated"] = listed[:limits["images"]], True
+    return {"images": listed, "missing": missing, "scan": scan}
+
+
 def find_interfaces_tlb():
     """从注册表中的类型库登记定位接口类型库；找不到时报错，不猜测路径。"""
     import winreg
@@ -60,17 +224,22 @@ def find_interfaces_tlb():
     return path
 
 
-def _addin_manager(sw, call):
-    """取得早期绑定的 IVisualizeAddinManager；附加模块未启用时明确报错。"""
+def _addin_manager(sw, call, state=None):
+    """取得早期绑定的 IVisualizeAddinManager；附加模块未启用时明确报错。
+    state["loaded_now"] tells whether the add-in had to be loaded by this call."""
     import comtypes
     import comtypes.client
     tlb = find_interfaces_tlb()
     addin = call(sw, "GetAddInObject", ADDIN_PROGID)
+    if state is not None:
+        state["loaded_now"] = False
     if addin is None:
         # 新启动的实例默认不加载；按安装目录中的实现 DLL 完整路径加载（GUID 方式返回 swFileNotFound）。
         dll = tlb.with_name("SolidWorks.Visualize.Implementation.dll")
         if not dll.is_file():
             raise RuntimeError("SOLIDWORKS Visualize add-in DLL is missing")
+        if state is not None:
+            state["loaded_now"] = True
         call(sw, "LoadAddIn", str(dll))
         addin = call(sw, "GetAddInObject", ADDIN_PROGID)
     if addin is None:
@@ -86,31 +255,51 @@ def _addin_manager(sw, call):
 
 def run_visualize_render(sw, model, *, process_id, timeout_seconds=1200, queue_wait_seconds=600, **values):
     """One render at a time on the PC; leftover and orphan Offline Renderers closed first; a watchdog closes the own
-    renderer when timeout_seconds run out, so the call returns instead of hanging."""
+    renderer when timeout_seconds run out, so the call returns instead of hanging.
+
+    report["timings_seconds"] gives the wall time of each phase (waiting for the render lock, closing stale
+    renderers, document checks, decal image scan, add-in load, view and render option setup, render, restore,
+    closing the own renderer) and the total; an exception carries the same dict as exc.timings_seconds."""
     from scripts.sw_visualize_renderer import RenderLock, close_own, prepare
 
     if type(process_id) is not int or process_id <= 0:
         raise ValueError("Exact positive process_id required")
-    with RenderLock(queue_wait_seconds):
-        stale = prepare(process_id)
+    clock = PhaseClock()
+    try:
+        with ExitStack() as stack:
+            with clock.phase("render_lock_wait"):
+                stack.enter_context(RenderLock(queue_wait_seconds))
+            with clock.phase("stale_renderer_cleanup"):
+                stale = prepare(process_id)
+            try:
+                report = _render(sw, model, process_id=process_id, timeout_seconds=timeout_seconds, clock=clock,
+                                 **values)
+            finally:
+                with clock.phase("leftover_renderer_cleanup"):
+                    leftover = close_own(process_id)
+            report["stale_renderers_closed"] = stale
+            report["leftover_renderer_closed"] = leftover
+    except Exception as exc:
         try:
-            report = _render(sw, model, process_id=process_id, timeout_seconds=timeout_seconds, **values)
-        finally:
-            leftover = close_own(process_id)
-        report["stale_renderers_closed"] = stale
-        report["leftover_renderer_closed"] = leftover
-        return report
+            exc.timings_seconds = clock.report()
+        except Exception:  # noqa: BLE001 - an exception type without attributes keeps its own message
+            pass
+        raise
+    report["timings_seconds"] = clock.report()
+    return report
 
 
 def _render(sw, model, *, process_id, expected_document_path, output_dir, job_name,
             width=1200, height=1200, frame_count=200, image_format="png",
             include_alpha=False, denoiser=False, yaw_deg=20.0, pitch_deg=12.0,
-            zoom_box_mm=None, perspective=True, hide_reference_types=True, timeout_seconds=1200):
+            zoom_box_mm=None, perspective=True, hide_reference_types=True, timeout_seconds=1200, clock=None):
     """阻塞渲染一帧并恢复视图状态；返回含耗时与输出文件的报告。"""
     from scripts.sw_cam_feature_sketch import _call_method as call, _double_array, _point
     from scripts.sw_cam_thread import _file_hash
     from scripts.sw_operation_guard import absolute_document_path, _path_identity
+    from scripts.sw_visualize_renderer import RendererError, Watchdog
 
+    clock = clock if clock is not None else PhaseClock()
     if type(process_id) is not int or process_id <= 0:
         raise ValueError("Exact positive process_id required")
     if not absolute_document_path(expected_document_path) or not Path(expected_document_path).is_file():
@@ -128,62 +317,78 @@ def _render(sw, model, *, process_id, expected_document_path, output_dir, job_na
             raise ValueError("Active saved part/assembly identity changed")
         return {"needs_save": bool(call(model, "GetSaveFlag")), "file_sha256": _file_hash(expected_document_path)}
 
-    before = guard()
-    manager = _addin_manager(sw, call)
-    options = manager.RenderOptions
-    extension = model.Extension
-    view = model.ActiveView
-    if view is None:
-        raise ValueError("Active model view required")
-    saved = {"hide_all": bool(call(extension, "GetUserPreferenceToggle", TOGGLE_HIDE_ALL_TYPES, 0)),
-             "perspective": bool(call(view, "HasPerspective")), "orientation": view.Orientation3,
-             "scale": float(view.Scale2), "translation": view.Translation3}
-    saved_options = {name: getattr(options, name) for name in (
-        "JobName", "OutputFolder", "ImageFormat", "IncludeAlpha", "Width", "Height",
-        "DenoiserEnabled", "TerminationMode", "FrameCount")}
+    with clock.phase("document_check"):
+        before = guard()
+    with clock.phase("decal_scan"):
+        decals = collect_decal_images(model, call)
+    addin = {}
+    with clock.phase("addin_load"):
+        manager = _addin_manager(sw, call, addin)
+    with clock.phase("options_setup"):
+        options = manager.RenderOptions
+        saved_options = {name: getattr(options, name) for name in (
+            "JobName", "OutputFolder", "ImageFormat", "IncludeAlpha", "Width", "Height",
+            "DenoiserEnabled", "TerminationMode", "FrameCount")}
+    with clock.phase("view_setup"):
+        extension = model.Extension
+        view = model.ActiveView
+        if view is None:
+            raise ValueError("Active model view required")
+        saved = {"hide_all": bool(call(extension, "GetUserPreferenceToggle", TOGGLE_HIDE_ALL_TYPES, 0)),
+                 "perspective": bool(call(view, "HasPerspective")), "orientation": view.Orientation3,
+                 "scale": float(view.Scale2), "translation": view.Translation3}
     report = {"status": "error", "job_folder": str(job_dir), "width": width, "height": height,
               "frame_count": frame_count, "image_format": image_format, "include_alpha": bool(include_alpha),
               "denoiser": bool(denoiser), "yaw_deg": float(yaw_deg), "pitch_deg": float(pitch_deg),
               "zoom_box_mm": box, "before": before, "model_saved": False, "model_rebuilt": False,
-              "manual_review_required": True}
+              "manual_review_required": True, "addin_loaded_now": bool(addin.get("loaded_now")),
+              "missing_decal_images": decals["missing"], "decal_images": decals["images"],
+              "decal_scan": decals["scan"]}
+    if decals["missing"]:
+        report["warnings"] = [f"{len(decals['missing'])} decal image file(s) not found on this PC; those decals "
+                              "may be missing from the render: " + "; ".join(decals["missing"][:5])
+                              + (" ..." if len(decals["missing"]) > 5 else "")]
     try:
-        call(model, "ClearSelection2", True)
-        if hide_reference_types:
-            call(extension, "SetUserPreferenceToggle", TOGGLE_HIDE_ALL_TYPES, 0, True)
-        if perspective and not saved["perspective"]:
-            call(view, "AddPerspective")
-        elif not perspective and saved["perspective"]:
-            call(view, "RemovePerspective")
-        utility = call(sw, "GetMathUtility")
-        transform = call(utility, "CreateTransform", _double_array(rotation))
-        if transform is None:
-            raise ValueError("CreateTransform returned null")
-        view.Orientation3 = transform
-        if box is None:
-            call(model, "ViewZoomtofit2")
-        else:
-            orientation = view.Orientation3
-            points = [_point(utility, [v / 1000.0 for v in corner], orientation)
-                      for corner in product(*[(box[i], box[i + 3]) for i in range(3)])]
-            region = [min(p[i] for p in points) for i in range(3)] + [max(p[i] for p in points) for i in range(3)]
-            if any(region[i] >= region[i + 3] for i in (0, 1)):
-                raise ValueError("Degenerate projected zoom region")
-            call(model, "ViewZoomTo2", *region)
-        call(model, "ClearSelection2", True)
-        call(model, "GraphicsRedraw2")
-        guard()
-        options.JobName = job_name
-        options.OutputFolder = str(job_dir.parent)
-        options.ImageFormat = IMAGE_FORMATS[image_format]
-        options.IncludeAlpha = bool(include_alpha)
-        options.Width, options.Height = width, height
-        options.DenoiserEnabled = bool(denoiser)
-        options.TerminationMode = TERMINATION_QUALITY
-        options.FrameCount = frame_count
-        from scripts.sw_visualize_renderer import RendererError, Watchdog
+        with clock.phase("view_setup"):
+            call(model, "ClearSelection2", True)
+            if hide_reference_types:
+                call(extension, "SetUserPreferenceToggle", TOGGLE_HIDE_ALL_TYPES, 0, True)
+            if perspective and not saved["perspective"]:
+                call(view, "AddPerspective")
+            elif not perspective and saved["perspective"]:
+                call(view, "RemovePerspective")
+            utility = call(sw, "GetMathUtility")
+            transform = call(utility, "CreateTransform", _double_array(rotation))
+            if transform is None:
+                raise ValueError("CreateTransform returned null")
+            view.Orientation3 = transform
+            if box is None:
+                call(model, "ViewZoomtofit2")
+            else:
+                orientation = view.Orientation3
+                points = [_point(utility, [v / 1000.0 for v in corner], orientation)
+                          for corner in product(*[(box[i], box[i + 3]) for i in range(3)])]
+                region = [min(p[i] for p in points) for i in range(3)] + [max(p[i] for p in points) for i in range(3)]
+                if any(region[i] >= region[i + 3] for i in (0, 1)):
+                    raise ValueError("Degenerate projected zoom region")
+                call(model, "ViewZoomTo2", *region)
+            call(model, "ClearSelection2", True)
+            call(model, "GraphicsRedraw2")
+        with clock.phase("document_check"):
+            guard()
+        with clock.phase("options_setup"):
+            options.JobName = job_name
+            options.OutputFolder = str(job_dir.parent)
+            options.ImageFormat = IMAGE_FORMATS[image_format]
+            options.IncludeAlpha = bool(include_alpha)
+            options.Width, options.Height = width, height
+            options.DenoiserEnabled = bool(denoiser)
+            options.TerminationMode = TERMINATION_QUALITY
+            options.FrameCount = frame_count
         started = time.monotonic()
-        with Watchdog(process_id, timeout_seconds) as watchdog:
-            result = manager.Render()
+        with clock.phase("render"):
+            with Watchdog(process_id, timeout_seconds) as watchdog:
+                result = manager.Render()
         report["render_seconds"] = round(time.monotonic() - started, 2)
         report["render_returned"] = bool(result)
         if watchdog.fired:
@@ -208,18 +413,20 @@ def _render(sw, model, *, process_id, expected_document_path, output_dir, job_na
         ]
         steps += [lambda n=n, v=v: setattr(options, n, v) for n, v in saved_options.items()]
         steps.append(lambda: call(model, "GraphicsRedraw2"))
-        for step in steps:
-            try:
-                step()
-            except Exception as exc:  # noqa: BLE001 - 恢复必须继续执行其余步骤
-                restore_errors.append(f"{type(exc).__name__}: {exc}")
+        with clock.phase("restore"):
+            for step in steps:
+                try:
+                    step()
+                except Exception as exc:  # noqa: BLE001 - 恢复必须继续执行其余步骤
+                    restore_errors.append(f"{type(exc).__name__}: {exc}")
         report["restore_errors"] = restore_errors
-        try:
-            after = guard()
-            report["after"] = after
-            report["saved_file_unchanged"] = after["file_sha256"] == before["file_sha256"]
-        except Exception as exc:  # noqa: BLE001
-            report["after_error"] = f"{type(exc).__name__}: {exc}"
+        with clock.phase("document_check"):
+            try:
+                after = guard()
+                report["after"] = after
+                report["saved_file_unchanged"] = after["file_sha256"] == before["file_sha256"]
+            except Exception as exc:  # noqa: BLE001
+                report["after_error"] = f"{type(exc).__name__}: {exc}"
     if report["restore_errors"] or report.get("saved_file_unchanged") is not True:
         report["status"] = "warn"
     return report
