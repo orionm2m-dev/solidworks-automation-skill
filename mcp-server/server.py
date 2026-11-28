@@ -18678,6 +18678,10 @@ class SolidWorksVisualizeRenderInput(ActiveDocumentInput):
         description="Model XYZ millimetres: xmin,ymin,zmin,xmax,ymax,zmax; omit to zoom to fit.")
     perspective: bool = True
     hide_reference_types: bool = True
+    timeout_seconds: int = Field(default=1200, ge=60, le=7200, strict=True,
+        description="Stop waiting after this time: the own Offline Renderer is closed and the call returns VISUALIZE_TIMEOUT.")
+    queue_wait_seconds: int = Field(default=600, ge=0, le=7200, strict=True,
+        description="Only one render runs on a PC: wait this long for another render to finish (VISUALIZE_RENDERER_BUSY after).")
     response_format: ResponseFormat = ResponseFormat.JSON
 
 
@@ -18685,7 +18689,7 @@ class SolidWorksVisualizeRenderInput(ActiveDocumentInput):
     annotations={"readOnlyHint": False, "destructiveHint": False,
                  "idempotentHint": False, "openWorldHint": False})
 def solidworks_visualize_render(params: SolidWorksVisualizeRenderInput) -> str:
-    """Render one photorealistic frame of the active saved part/assembly through the official SOLIDWORKS Visualize Add-in API (2025+): blocks until done, uses the document's appearances and scene, sets yaw/pitch/perspective for the frame and restores the view; does not rebuild or save. Requires the SOLIDWORKS Visualize add-in to be loaded."""
+    """Render one photorealistic frame of the active saved part/assembly through the official SOLIDWORKS Visualize Add-in API (2025+): blocks until done, uses the document's appearances and scene, sets yaw/pitch/perspective for the frame and restores the view; does not rebuild or save. Requires the SOLIDWORKS Visualize add-in to be loaded. One render at a time per PC; a leftover or orphan Offline Renderer is closed first (it would block every later render), another client's live renderer is reported as VISUALIZE_RENDERER_BUSY, and timeout_seconds bounds the render."""
     def op():
         if type(_selected_process_id) is not int or _selected_process_id != params.process_id:
             raise ValueError("process_id must match the existing selected SOLIDWORKS process")

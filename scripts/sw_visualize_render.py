@@ -84,10 +84,28 @@ def _addin_manager(sw, call):
     return unknown.QueryInterface(module.IVisualizeAddin).GetAddinManager()
 
 
-def run_visualize_render(sw, model, *, process_id, expected_document_path, output_dir, job_name,
-                         width=1200, height=1200, frame_count=200, image_format="png",
-                         include_alpha=False, denoiser=False, yaw_deg=20.0, pitch_deg=12.0,
-                         zoom_box_mm=None, perspective=True, hide_reference_types=True):
+def run_visualize_render(sw, model, *, process_id, timeout_seconds=1200, queue_wait_seconds=600, **values):
+    """One render at a time on the PC; leftover and orphan Offline Renderers closed first; a watchdog closes the own
+    renderer when timeout_seconds run out, so the call returns instead of hanging."""
+    from scripts.sw_visualize_renderer import RenderLock, close_own, prepare
+
+    if type(process_id) is not int or process_id <= 0:
+        raise ValueError("Exact positive process_id required")
+    with RenderLock(queue_wait_seconds):
+        stale = prepare(process_id)
+        try:
+            report = _render(sw, model, process_id=process_id, timeout_seconds=timeout_seconds, **values)
+        finally:
+            leftover = close_own(process_id)
+        report["stale_renderers_closed"] = stale
+        report["leftover_renderer_closed"] = leftover
+        return report
+
+
+def _render(sw, model, *, process_id, expected_document_path, output_dir, job_name,
+            width=1200, height=1200, frame_count=200, image_format="png",
+            include_alpha=False, denoiser=False, yaw_deg=20.0, pitch_deg=12.0,
+            zoom_box_mm=None, perspective=True, hide_reference_types=True, timeout_seconds=1200):
     """阻塞渲染一帧并恢复视图状态；返回含耗时与输出文件的报告。"""
     from scripts.sw_cam_feature_sketch import _call_method as call, _double_array, _point
     from scripts.sw_cam_thread import _file_hash
@@ -162,10 +180,15 @@ def run_visualize_render(sw, model, *, process_id, expected_document_path, outpu
         options.DenoiserEnabled = bool(denoiser)
         options.TerminationMode = TERMINATION_QUALITY
         options.FrameCount = frame_count
+        from scripts.sw_visualize_renderer import RendererError, Watchdog
         started = time.monotonic()
-        result = manager.Render()
+        with Watchdog(process_id, timeout_seconds) as watchdog:
+            result = manager.Render()
         report["render_seconds"] = round(time.monotonic() - started, 2)
         report["render_returned"] = bool(result)
+        if watchdog.fired:
+            raise RendererError("VISUALIZE_TIMEOUT",
+                                f"render did not finish in {timeout_seconds} s; Offline Renderer {watchdog.closed} was closed")
         files = sorted(p for p in job_dir.glob("*") if p.is_file()) if job_dir.is_dir() else []
         images = [p for p in files if p.suffix.lower() in IMAGE_SUFFIXES[image_format] and p.stat().st_size > 0]
         report["files"] = [{"path": str(p), "bytes": p.stat().st_size} for p in files]
