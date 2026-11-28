@@ -232,6 +232,17 @@ def polyline_segments(op):
     return list(zip(pts[:-1], pts[1:]))
 
 
+def placement_error(pairs):
+    """[(回读点列, 期望点列)] → 最大坐标偏差 mm；任何一条读不回点则 None。"""
+    worst = 0.0
+    for got, want in pairs:
+        if not got or len(got) != len(want):
+            return None
+        for g, w in zip(got, want):
+            worst = max(worst, abs(g[0] - w[0]), abs(g[1] - w[1]))
+    return round(worst, 4)
+
+
 # ---------- COM ----------
 
 def _m(value):
@@ -256,6 +267,21 @@ def _activate_sheet(draw, name):
             raise RuntimeError(f'ActivateSheet failed: {name}')
     draw.EditSheet()
     draw.ClearSelection2(True)
+
+
+def sheet_scale_from_properties(props):
+    """图纸比例 scale1/scale2（GetProperties2 的 [2]、[3]）；读不到时按 1:1。"""
+    try:
+        s1, s2 = float(props[2]), float(props[3])
+    except (IndexError, TypeError, ValueError):
+        return 1.0
+    return s1 / s2 if s1 > 0 and s2 > 0 else 1.0
+
+
+def _sheet_scale(draw):
+    """当前页比例。页面草图（图纸视图）的坐标按此比例缩放：纸面 mm = 草图 mm × 比例。"""
+    from scripts.sw_connect import get_com_member as get
+    return sheet_scale_from_properties(list(get(get(draw, 'GetCurrentSheet'), 'GetProperties2') or []))
 
 
 def _views(draw):
@@ -385,22 +411,22 @@ def dimension_matches(rec, op):
     return value is not None and abs(float(value) - number) < 0.005
 
 
-def _point_mm(p):
+def _point_mm(p, scale=1.0):
     from scripts.sw_connect import get_com_member as get
-    return (_mm(get(p, 'X')), _mm(get(p, 'Y')))
+    return (_mm(float(get(p, 'X')) * scale), _mm(float(get(p, 'Y')) * scale))
 
 
-def _segment_record(seg):
-    """线段与圆弧给出坐标；其余类型只给类型码。"""
+def _segment_record(seg, scale=1.0):
+    """线段与圆弧给出坐标（草图坐标 × scale；页面草图传页比例得纸面 mm）；其余类型只给类型码。"""
     from scripts.sw_connect import get_com_member as get
     kind = int(get(seg, 'GetType'))
     rec = {'type': {0: 'line', 1: 'arc', 2: 'ellipse', 3: 'spline', 4: 'text', 5: 'parabola'}.get(kind, str(kind))}
     try:
         if kind == 0:
-            rec['points_mm'] = [_point_mm(get(seg, 'GetStartPoint2')), _point_mm(get(seg, 'GetEndPoint2'))]
+            rec['points_mm'] = [_point_mm(get(seg, 'GetStartPoint2'), scale), _point_mm(get(seg, 'GetEndPoint2'), scale)]
         elif kind == 1:
-            c = _point_mm(get(seg, 'GetCenterPoint2'))
-            r = _mm(get(seg, 'GetRadius'))
+            c = _point_mm(get(seg, 'GetCenterPoint2'), scale)
+            r = _mm(float(get(seg, 'GetRadius')) * scale)
             rec.update(center_mm=c, radius_mm=r,
                        points_mm=[(c[0] - r, c[1] - r), (c[0] + r, c[1] + r)])
     except Exception as exc:  # noqa: BLE001
@@ -461,8 +487,9 @@ def inspect_2d(draw, output_path, sheet=None, max_segments_per_sheet=20000):
             _activate_sheet(draw, name)
             sh = get(draw, 'GetCurrentSheet')
             props = list(get(sh, 'GetProperties2') or [])
+            scale = sheet_scale_from_properties(props)
             rec = {'name': name, 'size_mm': [_mm(props[5]), _mm(props[6])] if len(props) > 6 else None,
-                   'views': [], 'notes': [], 'segments': [], 'segment_types': {}}
+                   'sheet_scale': scale, 'views': [], 'notes': [], 'segments': [], 'segment_types': {}}
             for i, v in enumerate(_views(draw)):
                 vname = str(get(v, 'GetName2'))
                 vrec = {'name': vname, 'sheet_view': i == 0}
@@ -485,8 +512,11 @@ def inspect_2d(draw, output_path, sheet=None, max_segments_per_sheet=20000):
                 segs = _sheet_segments(v)
                 vrec['segment_count'] = len(segs)
                 for seg in segs[:max_segments_per_sheet]:
-                    s = _segment_record(seg)
+                    # 页面草图：纸面 mm；工程视图草图：视图自身坐标（未换算到纸面）。
+                    s = _segment_record(seg, scale if i == 0 else 1.0)
                     s['view'] = vname
+                    if i != 0:
+                        s['space'] = 'view_sketch'
                     rec['segments'].append(s)
                     rec['segment_types'][s['type']] = rec['segment_types'].get(s['type'], 0) + 1
                 if len(segs) > max_segments_per_sheet:
@@ -559,6 +589,19 @@ def import_dwg(sw, source_path, output_path, *, import_method=None, dry_run=True
     return result
 
 
+def _picture_size(pic):
+    """ISketchPicture.GetSize(out Width, out Height)：pywin32 需按引用传参；读不到返回 None。"""
+    import pythoncom
+    from win32com.client import VARIANT
+    w = VARIANT(pythoncom.VT_BYREF | pythoncom.VT_R8, 0.0)
+    h = VARIANT(pythoncom.VT_BYREF | pythoncom.VT_R8, 0.0)
+    try:
+        pic.GetSize(w, h)
+    except Exception:  # noqa: BLE001
+        return None
+    return (float(w.value), float(h.value)) if w.value and h.value else None
+
+
 def _apply_pen(seg, pen):
     from scripts.sw_connect import get_com_member as get
     applied = {}
@@ -604,9 +647,11 @@ def _resolve(draw, sheet_edit):
                 problems.append(f'{kind} {op.match!r}: found {len(hits)}, expected {op.expected_count}')
     sheet_view = _views(draw)[0]
     segs = _sheet_segments(sheet_view)
+    scale = _sheet_scale(draw)
+    plan['sheet_scale'] = scale
     for op in sheet_edit.delete_in_box:
         n_hits = [n for n in notes if _note_in_box(n, op.box_mm)] if op.notes else []
-        s_hits = [s for s in segs if _segment_in_box(s, op.box_mm)] if op.segments else []
+        s_hits = [s for s in segs if _segment_in_box(s, op.box_mm, scale)] if op.segments else []
         plan['delete_in_box'].append({'box_mm': op.box_mm, 'notes': len(n_hits), 'segments': len(s_hits)})
         if len(n_hits) + len(s_hits) > op.max_count:
             problems.append(f'delete_in_box {op.box_mm}: {len(n_hits) + len(s_hits)} > max_count {op.max_count}')
@@ -643,8 +688,8 @@ def _note_in_box(note, box):
     return inside_box(pts, box)
 
 
-def _segment_in_box(seg, box):
-    rec = _segment_record(seg)
+def _segment_in_box(seg, box, scale=1.0):
+    rec = _segment_record(seg, scale)
     return bool(rec.get('points_mm')) and inside_box(rec['points_mm'], box)
 
 
@@ -700,6 +745,12 @@ def edit_2d(sw, draw, spec, dry_run=True):
         notes, texts, segs, _plan, again = _resolve(draw, se)
         if again:
             raise RuntimeError(f'Matches changed before edit: {again}')
+        # 页面草图按页比例缩放：纸面 mm ÷ 比例 = 草图坐标（1:20 的页上 10 mm 线 = 草图 200 mm）。
+        scale = _sheet_scale(draw)
+        res['sheet_scale'] = scale
+
+        def sk(value_mm):
+            return _m(float(value_mm) / scale)
         # 删除：框内实体与匹配注释一次选中后删除。
         draw.ClearSelection2(True)
         selected = 0
@@ -709,7 +760,7 @@ def edit_2d(sw, draw, spec, dry_run=True):
                 targets.update(i for i, n in enumerate(notes) if _note_in_box(n, op.box_mm))
             if op.segments:
                 for s in segs:
-                    if _segment_in_box(s, op.box_mm) and s.Select4(True, null):
+                    if _segment_in_box(s, op.box_mm, scale) and s.Select4(True, null):
                         selected += 1
         for op in se.delete_notes:
             targets.update(i for i, t in enumerate(texts)
@@ -771,25 +822,27 @@ def edit_2d(sw, draw, spec, dry_run=True):
         draw.EditSheet()
         sm.AddToDB = True
         pens = []
+        placed = []  # (实体, 期望纸面坐标)：创建后回读核对位置
         try:
             def line(a, b, pen):
-                seg = sm.CreateLine(_m(a[0]), _m(a[1]), 0, _m(b[0]), _m(b[1]), 0)
+                seg = sm.CreateLine(sk(a[0]), sk(a[1]), 0, sk(b[0]), sk(b[1]), 0)
                 if seg is None:
                     raise RuntimeError(f'CreateLine failed {a}->{b}')
                 pens.append(_apply_pen(seg, pen))
+                placed.append((seg, [tuple(a), tuple(b)]))
             for op in se.lines:
                 line(*op.points_mm, op)
             for op in se.polylines:
                 for a, b in polyline_segments(op):
                     line(a, b, op)
             for op in se.circles:
-                seg = sm.CreateCircleByRadius(_m(op.center_mm[0]), _m(op.center_mm[1]), 0, _m(op.radius_mm))
+                seg = sm.CreateCircleByRadius(sk(op.center_mm[0]), sk(op.center_mm[1]), 0, sk(op.radius_mm))
                 if seg is None:
                     raise RuntimeError(f'CreateCircleByRadius failed {op.center_mm}')
                 pens.append(_apply_pen(seg, op))
             for op in se.arcs:
                 c, s, e = op.center_mm, op.start_mm, op.end_mm
-                seg = sm.CreateArc(_m(c[0]), _m(c[1]), 0, _m(s[0]), _m(s[1]), 0, _m(e[0]), _m(e[1]), 0,
+                seg = sm.CreateArc(sk(c[0]), sk(c[1]), 0, sk(s[0]), sk(s[1]), 0, sk(e[0]), sk(e[1]), 0,
                                    1 if op.counterclockwise else -1)
                 if seg is None:
                     raise RuntimeError(f'CreateArc failed {op.center_mm}')
@@ -798,6 +851,12 @@ def edit_2d(sw, draw, spec, dry_run=True):
             sm.AddToDB = False
         res['geometry_created'] = len(pens)
         res['pen_readback_sample'] = [p for p in pens if p][:5]
+        if placed:
+            res['placement_max_error_mm'] = placement_error(
+                [(_segment_record(seg, scale).get('points_mm'), want) for seg, want in placed])
+            if res['placement_max_error_mm'] is None or res['placement_max_error_mm'] > 0.05:
+                res['placement_warning'] = 'lines read back away from the requested sheet coordinates'
+
         added = []
         for op in se.notes:
             draw.ClearSelection2(True)
@@ -832,12 +891,13 @@ def edit_2d(sw, draw, spec, dry_run=True):
             w = _m(op.width_mm)
             h = _m(op.height_mm) if op.height_mm else None
             if h is None:
-                cur = pic.GetSize()
-                cw, ch = (float(cur[0]), float(cur[1])) if cur else (w, w)
-                h = w * ch / cw if cw else w
-            pic.SetSize(w, h, op.height_mm is None)
-            pic.SetOrigin(_m(op.origin_mm[0]), _m(op.origin_mm[1]))
-            pics.append({'path': op.path, 'size_mm': [_mm(x) for x in (pic.GetSize() or [])][:2]})
+                cur = _picture_size(pic)
+                cw, ch = cur if cur else (w, w)
+                h = w * ch / cw if cw else w  # 只用宽高比，与比例无关
+            pic.SetSize(w / scale, h / scale, op.height_mm is None)
+            pic.SetOrigin(sk(op.origin_mm[0]), sk(op.origin_mm[1]))
+            got = _picture_size(pic)
+            pics.append({'path': op.path, 'size_mm': [_mm(x * scale) for x in got] if got else None})
         res['pictures'] = pics
         if se.rename_to:
             get(draw, 'GetCurrentSheet').SetName(se.rename_to)
@@ -1107,7 +1167,26 @@ def _set_properties(draw, properties):
     return out
 
 
-def new_drawing_from_template(sw, template_path, save_as, *, sheet_name=None, properties=None):
+def _set_sheet_scale(sheet, scale):
+    """改页比例（保留纸张、图框、投影法、尺寸），回读不符即报错；返回 [scale1, scale2]。"""
+    from scripts.sw_connect import get_com_member as get
+    s1, s2 = (float(x) for x in scale)
+    if not (s1 > 0 and s2 > 0):
+        raise ValueError(f'sheet scale must be positive, got {scale}')
+    props = list(get(sheet, 'GetProperties2') or [])
+    if len(props) < 8:
+        raise RuntimeError(f'sheet properties unreadable: {props}')
+    # ISheet.SetProperties2(PaperSz, Templ, Scale1, Scale2, FirstAngle, Width, Height, SameCustomProp)
+    sheet.SetProperties2(int(props[0]), int(props[1]), s1, s2, bool(props[4]), float(props[5]), float(props[6]),
+                         bool(props[7]))
+    back = list(get(sheet, 'GetProperties2') or [])
+    got = sheet_scale_from_properties(back)
+    if abs(got - s1 / s2) > 1e-9:
+        raise RuntimeError(f'sheet scale readback {back[2:4]} != {[s1, s2]}')
+    return [float(back[2]), float(back[3])]
+
+
+def new_drawing_from_template(sw, template_path, save_as, *, sheet_name=None, properties=None, sheet_scale=None):
     """由工程图模板新建无三维模型的工程图并保存；不覆盖已有文件。"""
     import pythoncom
     from win32com.client import VARIANT
@@ -1123,6 +1202,8 @@ def new_drawing_from_template(sw, template_path, save_as, *, sheet_name=None, pr
         raise RuntimeError(f'NewDocument did not create a drawing from {template_path}')
     if sheet_name:
         get(draw, 'GetCurrentSheet').SetName(sheet_name)
+    if sheet_scale is not None:
+        _set_sheet_scale(get(draw, 'GetCurrentSheet'), sheet_scale)
     written = _set_properties(draw, properties)
     draw.ForceRebuild3(False)
     Path(save_as).parent.mkdir(parents=True, exist_ok=True)
@@ -1134,10 +1215,11 @@ def new_drawing_from_template(sw, template_path, save_as, *, sheet_name=None, pr
     props = list(get(sheet, 'GetProperties2') or [])
     return {'status': 'created', 'drawing_path': str(get(draw, 'GetPathName')), 'template_path': str(template_path),
             'sheet_names': _sheet_names(draw), 'sheet_size_mm': [_mm(props[5]), _mm(props[6])] if len(props) > 6 else None,
+            'sheet_scale': [float(props[2]), float(props[3])] if len(props) > 3 else None,
             'sheet_format': str(get(sheet, 'GetTemplateName') or ''), 'properties_written': written}
 
 
-def add_sheet_from_template(sw, draw, template_path, name, *, properties=None, save=True):
+def add_sheet_from_template(sw, draw, template_path, name, *, properties=None, save=True, scale=None):
     """从 .DRWDOT 模板复制第一页到当前工程图末尾并改名：页面尺寸与带属性链接的图框完全随模板。"""
     import pythoncom
     from win32com.client import VARIANT
@@ -1181,11 +1263,14 @@ def add_sheet_from_template(sw, draw, template_path, name, *, properties=None, s
     draw.ActivateSheet(added[0])
     sheet = get(draw, 'GetCurrentSheet')
     sheet.SetName(name)
+    if scale is not None:
+        _set_sheet_scale(sheet, scale)
     written = _set_properties(draw, properties)
     draw.ForceRebuild3(False)
     props = list(get(sheet, 'GetProperties2') or [])
     out = {'status': 'added', 'sheet': str(get(sheet, 'GetName')), 'sheet_names': _sheet_names(draw),
            'sheet_size_mm': [_mm(props[5]), _mm(props[6])] if len(props) > 6 else None,
+           'sheet_scale': [float(props[2]), float(props[3])] if len(props) > 3 else None,
            'template_path': str(template_path), 'properties_written': written}
     if save:
         err = VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
@@ -1247,6 +1332,26 @@ class ModelViewOp(Strict):
     name: str | None = Field(default=None, min_length=1, max_length=80)
 
 
+# swUserPreferenceToggle_e（swconst.tlb，SOLIDWORKS 2026 读出）：工程图里要隐藏的参考几何类型。
+# 草图（swDisplaySketches=196）不在其中：页面草图的线条要打印。
+REFERENCE_GEOMETRY_TOGGLES = {'origins': 6, 'axes': 4, 'planes': 5, 'temporary_axes': 7, 'coordinate_systems': 13,
+                              'points': 19, 'reference_points': 219, 'curves': 195, 'datum_coordinate_systems': 618}
+
+
+def hide_reference_geometry(draw):
+    """工程图文档级关闭原点、轴、基准面、坐标系、点、曲线的显示（视图里零部件的蓝色原点等不再出图）；返回回读。"""
+    from scripts.sw_connect import get_com_member as get
+    ext = get(draw, 'Extension')
+    out = {}
+    for name, code in REFERENCE_GEOMETRY_TOGGLES.items():
+        try:
+            ext.SetUserPreferenceToggle(code, 0, False)
+            out[name] = not bool(ext.GetUserPreferenceToggle(code, 0))
+        except Exception as exc:  # noqa: BLE001
+            out[name] = f'error: {exc}'
+    return out
+
+
 # 标准视图在 GetModelViewNames 开头的固定顺序（与界面语言无关）。
 STANDARD_VIEWS = ['*Normal To', '*Front', '*Back', '*Left', '*Right', '*Top', '*Bottom', '*Isometric', '*Trimetric', '*Dimetric']
 
@@ -1298,8 +1403,11 @@ def _activate_by_path(sw, path, title):
     _activate_doc(sw, Path(path).name if path else title)
 
 
-def insert_model_views(sw, draw, model_path, sheet, views, dry_run=True):
-    """把零件/装配体的命名视图放到现有工程图的指定页上（不改图框），按中心定位，可设比例与显示方式。"""
+def insert_model_views(sw, draw, model_path, sheet, views, dry_run=True, *, hide_reference=True, keep_sheet_scale=True):
+    """把零件/装配体的命名视图放到现有工程图的指定页上（不改图框），按中心定位，可设比例与显示方式。
+
+    插入第一个模型视图时 SOLIDWORKS 会自动改页比例（标题栏随之变化，页面草图也随之缩放）；keep_sheet_scale
+    在所有视图都给了 scale 时把页比例改回原值，否则只报告变化。hide_reference 隐藏原点、轴、坐标系等。"""
     import pythoncom
     from win32com.client import VARIANT
     from scripts.sw_connect import get_com_member as get
@@ -1328,6 +1436,7 @@ def insert_model_views(sw, draw, model_path, sheet, views, dry_run=True):
     sh = get(draw, 'GetCurrentSheet')
     props = list(get(sh, 'GetProperties2') or [])
     sheet_size = (_mm(props[5]), _mm(props[6])) if len(props) > 6 else None
+    scale_before = [float(props[2]), float(props[3])] if len(props) > 3 else None
     vec = lambda vals: VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_R8, tuple(vals))
     out = []
     for op in views:
@@ -1354,11 +1463,33 @@ def insert_model_views(sw, draw, model_path, sheet, views, dry_run=True):
         if sheet_size and not (0 <= box[0] and box[2] <= sheet_size[0] and 0 <= box[1] and box[3] <= sheet_size[1]):
             rec['warning'] = f'view outline outside sheet {sheet_size}'
         out.append(rec)
+    scale_info = sheet_scale_after_views(scale_before, list(get(sh, 'GetProperties2') or []),
+                                         all(op.scale is not None for op in views), keep_sheet_scale)
+    if scale_info.get('restore'):
+        scale_info['final'] = _set_sheet_scale(sh, scale_before)
+        draw.ForceRebuild3(False)
+    scale_info.pop('restore', None)
+    hidden = hide_reference_geometry(draw) if hide_reference else None
     err, warn = _byref_int(), _byref_int()
     if not draw.Save3(1, err, warn) and err.value:
         raise RuntimeError(f'Save failed: {err.value}, {warn.value}')
     return {'status': 'inserted', 'model_path': str(model_path), 'sheet': sheet, 'sheet_size_mm': sheet_size,
-            'views': out, 'manual_review_required': True}
+            'sheet_scale': scale_info, 'reference_geometry_hidden': hidden, 'views': out, 'manual_review_required': True}
+
+
+def sheet_scale_after_views(before, props_after, all_views_scaled, keep):
+    """插入视图后页比例是否被 SOLIDWORKS 改动、要不要改回：只有所有视图都有自己的比例时改回才不影响视图。"""
+    after = [float(props_after[2]), float(props_after[3])] if len(props_after) > 3 else None
+    info = {'before': before, 'after_insert': after, 'final': after}
+    if before is None or after is None or abs(before[0] / before[1] - after[0] / after[1]) < 1e-12:
+        return info
+    if keep and all_views_scaled:
+        info['restore'] = True
+    else:
+        info['warning'] = ('SOLIDWORKS changed the sheet scale when the first view was inserted; '
+                           'not restored because a view uses the sheet scale' if keep else
+                           'SOLIDWORKS changed the sheet scale when the first view was inserted')
+    return info
 
 
 class RevisionRow(Strict):

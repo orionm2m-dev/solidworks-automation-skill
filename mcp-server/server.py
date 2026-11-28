@@ -9160,6 +9160,9 @@ class SolidWorksDrawingNewFromTemplateInput(_Drawing2DBase):
     template_path: str = Field(min_length=1, description="Absolute .DRWDOT drawing template path.")
     save_as: str = Field(min_length=1, description="New absolute .SLDDRW path; must not exist.")
     sheet_name: Optional[str] = Field(default=None, min_length=1, max_length=80)
+    sheet_scale: Optional[Tuple[float, float]] = Field(
+        default=None, description="Sheet scale [numerator, denominator], e.g. [1, 1]; default keeps the template's. "
+                                  "Shown in the title block; views that use the sheet scale follow it.")
     properties: Optional[Dict[str, str]] = Field(
         default=None, description="Document custom properties read by the title block ($PRP links), e.g. DocumentNumber, Title, Revision, Status.")
 
@@ -9167,6 +9170,13 @@ class SolidWorksDrawingNewFromTemplateInput(_Drawing2DBase):
     @classmethod
     def _template(cls, value):
         return _absolute_with_suffix(value, {".drwdot"}, "template_path")
+
+    @field_validator("sheet_scale")
+    @classmethod
+    def _scale(cls, value):
+        if value is not None and not all(0 < v <= 10000 for v in value):
+            raise ValueError("sheet_scale values must be in (0, 10000]")
+        return value
 
     @field_validator("save_as")
     @classmethod
@@ -9183,7 +9193,8 @@ class SolidWorksDrawingAddSheetInput(ActiveDocumentInput):
     width_mm: Optional[float] = Field(default=None, ge=50, le=2000)
     height_mm: Optional[float] = Field(default=None, ge=50, le=2000)
     sheet_format_path: Optional[str] = Field(default=None, min_length=1, description="Absolute .SLDDRT sheet format path.")
-    scale: Tuple[float, float] = (1.0, 1.0)
+    scale: Optional[Tuple[float, float]] = Field(
+        default=None, description="Sheet scale [numerator, denominator]; default 1:1 for a custom sheet, the template's own for template_path.")
     first_angle: bool = True
     properties: Optional[Dict[str, str]] = None
     save: bool = True
@@ -9286,7 +9297,8 @@ def solidworks_drawing_new_from_template(params: SolidWorksDrawingNewFromTemplat
         from scripts.sw_drawing_2d import new_drawing_from_template
         sw, _previous = connect_solidworks(wait_seconds=1)
         return new_drawing_from_template(sw, params.template_path, params.save_as,
-                                         sheet_name=params.sheet_name, properties=params.properties)
+                                         sheet_name=params.sheet_name, properties=params.properties,
+                                         sheet_scale=params.sheet_scale)
     return _run_locked(op, params.response_format)
 
 
@@ -9302,9 +9314,9 @@ def solidworks_drawing_add_sheet(params: SolidWorksDrawingAddSheetInput) -> str:
         sw, draw = _active_drawing_required(params)
         if params.template_path:
             return add_sheet_from_template(sw, draw, params.template_path, params.name,
-                                           properties=params.properties, save=params.save)
+                                           properties=params.properties, save=params.save, scale=params.scale)
         return add_sheet(draw, params.name, params.width_mm, params.height_mm,
-                         sheet_format_path=params.sheet_format_path, scale=params.scale,
+                         sheet_format_path=params.sheet_format_path, scale=params.scale or (1.0, 1.0),
                          first_angle=params.first_angle, properties=params.properties, save=params.save)
     return _run_locked(op, params.response_format)
 
@@ -9439,6 +9451,11 @@ class SolidWorksDrawingInsertModelViewsInput(ActiveDocumentInput):
     model_path: str = Field(min_length=1, description="Absolute .SLDPRT/.SLDASM path.")
     sheet: str = Field(min_length=1, max_length=80)
     views: List[SolidWorksDrawingModelViewInput] = Field(min_length=1, max_length=16)
+    hide_reference_geometry: bool = Field(
+        default=True, description="Hide origins, axes, planes, coordinate systems, points and curves in the drawing so they are not printed.")
+    keep_sheet_scale: bool = Field(
+        default=True, description="SOLIDWORKS rescales the sheet when the first model view is inserted; restore the previous sheet scale "
+                                  "(title block, sheet sketch) when every view has its own scale.")
     dry_run: bool = True
     response_format: ResponseFormat = ResponseFormat.JSON
 
@@ -9565,7 +9582,8 @@ def solidworks_drawing_insert_model_views(params: SolidWorksDrawingInsertModelVi
         from scripts.sw_drawing_2d import insert_model_views
         sw, draw = _active_drawing_required(params)
         return insert_model_views(sw, draw, params.model_path, params.sheet,
-                                  [v.model_dump() for v in params.views], dry_run=params.dry_run)
+                                  [v.model_dump() for v in params.views], dry_run=params.dry_run,
+                                  hide_reference=params.hide_reference_geometry, keep_sheet_scale=params.keep_sheet_scale)
     return _run_locked(op, params.response_format)
 
 
