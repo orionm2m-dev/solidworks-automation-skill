@@ -4665,9 +4665,13 @@ def _feature_box_mm(feature) -> Optional[list]:
 
 
 def _faces_body_box_mm(faces) -> Optional[list]:
-    """这些面所在实体的包围盒（IBody2.GetBodyBox 的并集，毫米）；读不到时返回 None。"""
+    """这些面所在实体的包围盒（IBody2.GetBodyBox 的并集，毫米）；读不到时返回 None。
+
+    A feature's faces lie on one body (merged boss) or on the feature's own body: the first and the last face are
+    enough, so a profile with hundreds of faces costs four COM calls instead of two per face."""
+    faces = list(faces)
     boxes = []
-    for face in faces:
+    for face in faces[:1] + faces[-1:] if len(faces) > 1 else faces:
         try:
             box = list(get_com_member(get_com_member(face, "GetBody"), "GetBodyBox"))
         except Exception:
