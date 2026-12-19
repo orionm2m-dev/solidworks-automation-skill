@@ -37,7 +37,8 @@ def verify_launch_receipt(receipt_path, process_id, identity=_current_identity):
     """Check that process_id is still the process started by the executable launch in this receipt.
 
     The receipt is the JSON written by solidworks_connect(launch_mode="executable"). The live process must match its
-    PID, creation time (a reused PID has another one) and executable image.
+    PID, creation time (a reused PID has another one) and executable image. status "uncertain" is accepted too: the
+    launch proved its new process but did not attach to it in time, and a later solidworks_connect did.
     """
     import json
     from pathlib import Path
@@ -47,7 +48,7 @@ def verify_launch_receipt(receipt_path, process_id, identity=_current_identity):
     data = json.loads(path.read_text(encoding='utf-8'))
     recorded = data.get('process_identity') or {}
     problems = []
-    if data.get('status') != 'ok' or data.get('launch_mode') != 'executable' or data.get('new_process_verified') is not True:
+    if data.get('status') not in ('ok', 'uncertain') or data.get('launch_mode') != 'executable' or data.get('new_process_verified') is not True:
         problems.append('receipt is not a verified executable launch')
     pid = int(process_id)
     if type(data.get('process_id')) is not int or data.get('process_id') != pid or recorded.get('process_id') != pid:

@@ -71,6 +71,14 @@ def test_exits_once_when_receipt_matches_and_process_is_empty(tmp_path, kernel):
     assert kernel.closed is True
 
 
+def test_receipt_of_a_launch_attached_later_is_accepted(tmp_path, kernel):
+    uncertain = receipt(tmp_path, status="uncertain", phase="waiting_for_exact_pid_rot")
+    r = m.exit_empty_session(FakeSw(), 123, wait_seconds=5, startup_receipt_path=uncertain, identity=identity())
+    assert r["status"] == "exited" and r["receipt_verified"] is True
+    with pytest.raises(RuntimeError, match="PID reused"):
+        m.exit_empty_session(FakeSw(), 123, wait_seconds=5, startup_receipt_path=uncertain, identity=identity(create_time=1700000100.0))
+
+
 def test_exit_without_receipt_is_reported_as_unverified(kernel):
     r = m.exit_empty_session(FakeSw(), 123, wait_seconds=5)
     assert r["status"] == "exited" and r["receipt_verified"] is False
