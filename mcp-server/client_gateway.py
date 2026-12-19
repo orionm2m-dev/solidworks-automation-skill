@@ -421,7 +421,8 @@ def window_titles(pid: int) -> list[str] | None:
 
 def end_process(pid: int, created: float, wait_seconds: float = 15.0) -> bool:
     """@brief End exactly this SOLIDWORKS process. Creation time and image are checked on the handle that ends it, so a
-    reused process number is never hit. True when the process is gone."""
+    reused process number is never hit. True when the process is gone, False while Windows still takes it down (a SOLIDWORKS
+    ended during its start took up to a minute)."""
     import ctypes
     from ctypes import wintypes
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -442,7 +443,8 @@ def end_process(pid: int, created: float, wait_seconds: float = 15.0) -> bool:
         image = _image_of(kernel, handle) or ""
         if abs(live - created) >= 1.0 or ntpath.basename(image).lower() != SOLIDWORKS_IMAGE:
             raise GuardError("GATEWAY_PROCESS_CHANGED", f"process {pid} is not the SOLIDWORKS process of your launch any more")
-        kernel.TerminateProcess(handle, 1)
+        if not kernel.TerminateProcess(handle, 1) and process_create_time(pid) is not None:
+            raise GuardError("GATEWAY_CLOSE_DENIED", f"process {pid} refused to end (error {ctypes.get_last_error()})")
         return kernel.WaitForSingleObject(handle, int(wait_seconds * 1000)) == 0  # WAIT_OBJECT_0
     finally:
         kernel.CloseHandle(handle)
@@ -1042,11 +1044,12 @@ class Gateway:
             raise GuardError("GATEWAY_PROCESS_HAS_DOCUMENT",
                              f"process {pid} shows an open document ({documents[0]}): someone works in it on the node; not closed")
         gone = end_process(pid, created)
-        if gone and self.leases.owner_of(pid) == client:
+        if self.leases.owner_of(pid) == client:
             self.leases.release(pid)
-        log(f"failed launch of {client}: SOLIDWORKS process {pid} " + ("ended" if gone else "asked to end, still running"))
-        return {"status": "ok" if gone else "error", "process_id": pid, "process_exit_verified": gone, "window_titles": titles,
-                **({} if gone else {"error_code": "GATEWAY_CLOSE_NOT_FINISHED", "message": "the process has not ended yet; call again"})}
+        log(f"failed launch of {client}: SOLIDWORKS process {pid} " + ("ended" if gone else "is being taken down"))
+        return {"status": "ok", "process_id": pid, "process_exit_verified": gone, "window_titles": titles,
+                **({} if gone else {"message": "the process is ended, Windows is still taking it down (up to a minute); "
+                                               "you can launch again now"})}
 
     async def _rebind(self, client: ClientConfig, child: Child, session: ClientSession, name: str) -> None:
         """@brief A new server process of a client that still owns a SOLIDWORKS process (gateway restart, idle stop)

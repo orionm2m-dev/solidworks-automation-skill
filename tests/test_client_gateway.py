@@ -672,6 +672,17 @@ def test_failed_launch_stays_with_its_client_and_can_be_closed(running_gateway, 
     assert g.process_create_time(pid) is None and "your_failed_launch" not in closed[2][1]
 
 
+def test_process_still_being_taken_down_is_reported_as_closed(tmp_path, monkeypatch):
+    gw = g.Gateway(config(tmp_path))
+    gw.leases._create_time = lambda pid: 1.0
+    gw.leases.claim(77, "alice", failed_launch=True)
+    monkeypatch.setattr(g, "window_titles", lambda _pid: [])
+    monkeypatch.setattr(g, "end_process", lambda pid, created: False)
+    out = gw.close_failed_launch("alice", 77)
+    assert out["status"] == "ok" and out["process_exit_verified"] is False and "launch again" in out["message"]
+    assert gw.leases.of_client("alice") is None
+
+
 @pytest.mark.skipif(not WIN, reason="Windows processes")
 def test_receipt_naming_a_foreign_process_gives_nothing(running_gateway, python_as_solidworks):
     import os
