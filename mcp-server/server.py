@@ -4629,17 +4629,59 @@ def _active_part_required(params=None):
 
 @contextmanager
 def _exact_sketch_entry(model):
-    """绘制期间关闭草图推断捕捉，使图元按给定坐标落位（偏心圆曾被吸附到原点水平线）。"""
-    manager = getattr(model, "SketchManager", None)
-    if manager is None:
+    """绘制期间关闭草图推断捕捉，使图元按给定坐标落位（偏心圆、槽口和中心矩形曾被吸附到原点或坐标轴）。"""
+    from scripts.sw_part import exact_sketch_entry
+    with exact_sketch_entry(model):
         yield
-        return
-    previous = bool(manager.AddToDB)
-    manager.AddToDB = True
-    try:
-        yield
-    finally:
-        manager.AddToDB = previous
+
+
+def _expected_sketch_geometry(params):
+    """Line end points and (cx, cy, r) arcs, in metres, that the requested shape must have; None when not checked."""
+    from scripts.sw_connect import mm
+    x, y = mm(params.center_x_mm), mm(params.center_y_mm)
+    if params.shape == "circle":
+        return [], [(x, y, mm(params.radius_mm))]
+    if params.shape == "ring":
+        return [], [(x, y, mm(params.radius_mm)), (x, y, mm(params.inner_radius_mm))]
+    if params.shape == "rectangle":
+        w, h = mm(params.width_mm) / 2, mm(params.height_mm) / 2
+        return [(x - w, y - h), (x + w, y - h), (x + w, y + h), (x - w, y + h)], []
+    if params.shape == "corner_rectangle":
+        x2, y2 = mm(params.corner_x2_mm), mm(params.corner_y2_mm)
+        return [(x, y), (x2, y), (x2, y2), (x, y2)], []
+    if params.shape == "slot":
+        x2, y2, r = mm(params.slot_end_x_mm), mm(params.slot_end_y_mm), mm(params.radius_mm)
+        length = math.hypot(x2 - x, y2 - y)
+        if length < 1e-9:
+            return None
+        nx, ny = -(y2 - y) / length * r, (x2 - x) / length * r
+        return [(a + s * nx, b + s * ny) for a, b in ((x, y), (x2, y2)) for s in (1, -1)], [(x, y, r), (x2, y2, r)]
+    if params.shape == "polygon":
+        r = mm(params.radius_mm or 10.0)
+        return [(x + r * math.cos(2 * math.pi * i / params.sides), y + r * math.sin(2 * math.pi * i / params.sides))
+                for i in range(params.sides)], None
+    return None
+
+
+def _sketch_mismatch(model, params) -> Optional[dict]:
+    """Error fields when the drawn shape is not the requested one (snapped to the origin or an axis, or not drawn)."""
+    expected = _expected_sketch_geometry(params)
+    if expected is None:
+        return None
+    from scripts.sw_part import sketch_geometry_deviation
+    deviation = sketch_geometry_deviation(model, *expected)
+    if deviation is None or deviation <= 1e-6:
+        return None
+    absent = math.isinf(deviation)
+    return {
+        "error_code": "SW_SKETCH_GEOMETRY_MISMATCH",
+        "deviation_mm": None if absent else round(deviation * 1000, 6),
+        "message": f"The drawn {params.shape} is not the requested one ("
+                   + ("segments are missing or extra, or no sketch is open" if absent else f"off by {deviation * 1000:.4f} mm")
+                   + "). No feature was created.",
+        "suggestion": "Finish any sketch left open in the part, delete the sketch named in sketch_name if this call "
+                      "created it, then retry; shape='profile' takes the same outline as explicit points.",
+    }
 
 
 def _feature_face_boxes(feature) -> Tuple[list, list]:
@@ -7361,6 +7403,10 @@ def solidworks_sketch_and_extrude(params: SolidWorksSketchOnPlaneInput) -> str:
                                mm(params.radius_mm or 10.0), params.sides)
             elif params.shape == "profile":
                 sketch_profile(model, profile)
+            mismatch = _sketch_mismatch(model, params)
+
+        if mismatch:
+            return {"status": "error", "shape": params.shape, "feature_created": False, "sketch_name": str(sketch_ref), **mismatch}
 
         # 仅在非默认时传入可选参数，保持旧调用形式不变。
         start = {"start_offset": mm(params.start_offset_mm)} if params.start_offset_mm else {}

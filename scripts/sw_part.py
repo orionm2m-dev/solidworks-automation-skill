@@ -2,6 +2,7 @@
 SolidWorks 零件建模工具
 提供草图绘制和特征创建的常用函数
 """
+import math
 import weakref
 from dataclasses import dataclass
 from contextlib import contextmanager
@@ -624,6 +625,64 @@ def current_sketch_name(model, fallback="Sketch1"):
     return fallback
 
 
+@contextmanager
+def exact_sketch_entry(model):
+    """
+    绘制期间按给定坐标落位，不吸附到原点、坐标轴或已有几何；退出时恢复原设置。
+
+    只设 AddToDB 不够：槽口、中心矩形和多边形仍会被吸附（距轴 0.4 mm 的端点落到轴上，
+    矩形连尺寸都会变）。AutoInference=False 才关闭这些命令的推断捕捉。
+    """
+    manager = getattr(model, "SketchManager", None)
+    previous = []
+    try:
+        for name, value in (("AddToDB", True), ("AutoInference", False)):
+            old = getattr(manager, name, None)
+            if old is not None:
+                setattr(manager, name, value)
+                previous.append((name, bool(old)))
+        yield
+    finally:
+        for name, old in reversed(previous):
+            setattr(manager, name, old)
+
+
+def sketch_geometry_deviation(model, vertices=(), arcs=()):
+    """
+    当前草图的实际几何与预期的最大偏差（米）；没有打开的草图时为无穷大，读不到草图线段时返回 None。
+
+    参数:
+        vertices: 预期的直线端点 [(x, y), ...]（无直线时为空）
+        arcs: 预期的圆/圆弧 [(cx, cy, r), ...]；None 表示不比较。构造线不参与比较
+    """
+    try:
+        sketch_object = model.SketchManager.ActiveSketch
+        if sketch_object is None:  # 例如调用前已有草图处于编辑态，InsertSketch 只是把它关闭
+            return math.inf
+        segments = list(get_com_member(sketch_object, "GetSketchSegments") or [])
+        points, circles = [], []
+        for segment in segments:
+            if bool(segment.ConstructionGeometry):
+                continue
+            kind = int(get_com_member(segment, "GetType"))
+            if kind == 0:
+                for end in ("GetStartPoint2", "GetEndPoint2"):
+                    point = get_com_member(segment, end)
+                    points.append((float(point.X), float(point.Y)))
+            elif kind == 1:
+                center = get_com_member(segment, "GetCenterPoint2")
+                circles.append((float(center.X), float(center.Y), float(get_com_member(segment, "GetRadius"))))
+    except Exception:
+        return None
+
+    def one_way(source, target):
+        return max((min((math.dist(a, b) for b in target), default=math.inf) for a in source), default=0.0)
+
+    if arcs is None:
+        arcs = circles = ()
+    return max(one_way(vertices, points), one_way(points, vertices), one_way(arcs, circles), one_way(circles, arcs))
+
+
 def sketch_line(model, x1, y1, x2, y2):
     """画直线（单位: 米）"""
     return model.SketchManager.CreateLine(x1, y1, 0, x2, y2, 0)
@@ -631,19 +690,22 @@ def sketch_line(model, x1, y1, x2, y2):
 
 def sketch_rectangle(model, cx, cy, w, h):
     """以中心点画矩形（单位: 米）"""
-    return model.SketchManager.CreateCenterRectangle(
-        cx, cy, 0, cx + w / 2, cy + h / 2, 0
-    )
+    with exact_sketch_entry(model):
+        return model.SketchManager.CreateCenterRectangle(
+            cx, cy, 0, cx + w / 2, cy + h / 2, 0
+        )
 
 
 def sketch_corner_rectangle(model, x1, y1, x2, y2):
     """以对角线画矩形（单位: 米）"""
-    return model.SketchManager.CreateCornerRectangle(x1, y1, 0, x2, y2, 0)
+    with exact_sketch_entry(model):
+        return model.SketchManager.CreateCornerRectangle(x1, y1, 0, x2, y2, 0)
 
 
 def sketch_circle(model, cx, cy, radius):
     """画圆（单位: 米）"""
-    return model.SketchManager.CreateCircleByRadius(cx, cy, 0, radius)
+    with exact_sketch_entry(model):
+        return model.SketchManager.CreateCircleByRadius(cx, cy, 0, radius)
 
 
 def sketch_arc(model, cx, cy, x1, y1, x2, y2, direction=1):
@@ -661,20 +723,22 @@ def sketch_arc(model, cx, cy, x1, y1, x2, y2, direction=1):
 
 def sketch_polygon(model, cx, cy, radius, sides=6):
     """画正多边形（内切圆方式）"""
-    return model.SketchManager.CreatePolygon(cx, cy, 0, cx + radius, cy, 0, sides, True)
+    with exact_sketch_entry(model):
+        return model.SketchManager.CreatePolygon(cx, cy, 0, cx + radius, cy, 0, sides, True)
 
 
 def sketch_slot(model, x1, y1, x2, y2, radius):
     """画槽口；radius 为半宽，(x1, y1)–(x2, y2) 为两端圆弧中心"""
-    return model.SketchManager.CreateSketchSlot(
-        0,  # swSketchSlotCreationType_e: 0=Straight
-        0,  # swSketchSlotLengthType_e: 0=CenterCenter
-        2 * radius,  # 宽度 = 2 × 半宽（此前误传半宽，槽宽只有一半）
-        x1, y1, 0,
-        x2, y2, 0,
-        0, 0, 0,
-        1, False
-    )
+    with exact_sketch_entry(model):
+        return model.SketchManager.CreateSketchSlot(
+            0,  # swSketchSlotCreationType_e: 0=Straight
+            0,  # swSketchSlotLengthType_e: 0=CenterCenter
+            2 * radius,  # 宽度 = 2 × 半宽（此前误传半宽，槽宽只有一半）
+            x1, y1, 0,
+            x2, y2, 0,
+            0, 0, 0,
+            1, False
+        )
 
 
 def profile_arc_center(x1, y1, x2, y2, bulge):
@@ -691,11 +755,8 @@ def sketch_profile(model, vertices):
         vertices: [(x, y, bulge), ...]；bulge 描述该点到下一点的段：0=直线，
                   否则为圆弧，bulge = tan(圆心角/4)，>0 逆时针、<0 顺时针
     """
-    manager = model.SketchManager
-    old_add_to_db = bool(manager.AddToDB)
-    manager.AddToDB = True  # 不吸附到附近几何，端点按给定坐标落（同 sw_gear）
     segments = []
-    try:
+    with exact_sketch_entry(model):
         for (x1, y1, bulge), (x2, y2, _next) in zip(vertices, list(vertices[1:]) + list(vertices[:1])):
             if bulge:
                 cx, cy = profile_arc_center(x1, y1, x2, y2, bulge)
@@ -705,8 +766,6 @@ def sketch_profile(model, vertices):
             if segment is None:
                 raise RuntimeError(f"创建轮廓段失败: ({x1}, {y1}) -> ({x2}, {y2}), bulge={bulge}")
             segments.append(segment)
-    finally:
-        manager.AddToDB = old_add_to_db
     return segments
 
 
