@@ -14,10 +14,49 @@ def whoami() -> str:
                        "pid_env": os.environ.get("SOLIDWORKS_MCP_PROCESS_ID"), "child_pid": os.getpid()})
 
 
+def _failed_launch(p: dict) -> str:
+    """Launches that do not attach, chosen by version: 2010 the process starts; 2011 it does not, and the receipt names
+    someone else's process; 2012 the process starts and the call hangs until that process ends."""
+    import subprocess
+    import sys
+    import time
+    from pathlib import Path
+    receipt = Path(p["startup_receipt_path"])
+    if p["version"] == 2011:
+        receipt.write_text(json.dumps({"status": "uncertain", "process_id": int(os.environ["ECHO_FOREIGN_PID"])}), encoding="utf-8")
+    else:
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
+        receipt.write_text(json.dumps({"status": "pending", "process_id": None}), encoding="utf-8")  # as on a full disk
+        if p["version"] == 2012:
+            proc.wait()
+        time.sleep(float(p.get("wait_seconds") or 0))
+    return json.dumps({"status": "error", "error_code": "SW_EXECUTABLE_LAUNCH_UNCERTAIN", "message": "no moniker"})
+
+
+@mcp.tool()
+def solidworks_runtime_status() -> str:
+    return json.dumps({"status": "ready", "server_process_id": os.getpid()})
+
+
+@mcp.tool()
+def work_in(process_id: int) -> str:
+    """Like every tool that works through COM: the answer names the process the server is attached to."""
+    return json.dumps({"status": "ok", "process_id": process_id, "runtime_identity": {"server_process_id": os.getpid()}})
+
+
+@mcp.tool()
+def look_at(process_id: int) -> str:
+    """Like a tool that reads a process from outside, without COM."""
+    return json.dumps({"status": "inconclusive", "process_id": process_id})
+
+
 @mcp.tool()
 def solidworks_connect(params: dict | None = None) -> str:
     """Like the real server: one argument named params."""
     p = params or {}
+    if p.get("launch_new_instance") and p.get("version") in (2010, 2011, 2012):
+        return _failed_launch(p)
     pid = p.get("process_id") or 4242
     return json.dumps({"status": "ok", "process_id": pid})
 

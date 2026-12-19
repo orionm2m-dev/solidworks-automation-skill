@@ -38,12 +38,23 @@ from mcp import ClientSession, StdioServerParameters, types
 from mcp.client.stdio import stdio_client
 from mcp.server.lowlevel import Server
 
-GATEWAY_TOOLS = ("node_status", "workspace_upload", "workspace_download", "workspace_list")
+GATEWAY_TOOLS = ("node_status", "close_failed_launch", "workspace_upload", "workspace_download", "workspace_list")
+SERVER_START_SECONDS = 180.0  # a client server that has not answered initialize by then is given up
+PENDING_LAUNCH_SECONDS = 600.0  # how long a launch cut off from the gateway is still expected to start SOLIDWORKS
+STUCK_LAUNCH_MARGIN_SECONDS = 60.0  # past its wait_seconds, after which the client may end the process of a hung launch
 MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024  # whole file sent in parts
 MAX_UPLOAD_PART_BYTES = 2 * 1024 * 1024  # one call: base64 of it must stay under the SDK request limit (4 MB)
 MAX_CHUNK_BYTES = 4 * 1024 * 1024
 _WINDOWS_ABSOLUTE = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\)")
 _PID_KEYS = {"process_id"}
+
+
+def log(text: str) -> None:
+    """@brief A line for the gateway log. stderr is a file on the node's disk: when that is full the line is lost, not the call."""
+    try:
+        print(text, file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass
 
 
 # ---------------------------------------------------------------- configuration
@@ -216,6 +227,10 @@ def normalize_arguments(arguments: dict | None) -> dict:
 
 _PATHLIKE = re.compile(r"[\\/]|^\s*(?:~|%[^%]+%|\$|[A-Za-z]:|\.\.)")
 _UNCHECKED_KEYS = {"code", "content_base64", "purpose"}  # draft source and free text are not paths
+_EXECUTABLE_KEYS = {"expected_executable_path"}  # compared with the image of the client's own process, never opened
+SOLIDWORKS_IMAGE = "sldworks.exe"
+# "SOLIDWORKS ... - [Part1 *]" with the document window maximized, "SOLIDWORKS ... - Part1" otherwise.
+_DOCUMENT_TITLE = re.compile(r"\[[^\]]+\]|^SOLIDWORKS\b.* - \S", re.IGNORECASE)
 
 
 def resolve_like_server(text: str, workspace: str) -> str | None:
@@ -241,12 +256,15 @@ def tool_params(arguments: dict) -> dict:
 
 
 def check_arguments(name: str, arguments: dict, roots: list[str], owner_of, client: str,
-                    leased: dict[int, str] | None = None, max_solidworks: int = 0, pending_launches: int = 0) -> None:
+                    leased: dict[int, str] | None = None, max_solidworks: int = 0, pending_launches: int = 0,
+                    failed_launch: int | None = None) -> None:
     """@brief Refuse paths outside the client's roots, foreign process ids and non-receipt launches.
 
     roots[0] is the client's workspace, the working directory of its server: relative paths resolve there."""
     for key, text in iter_strings(arguments):
         if key in _UNCHECKED_KEYS or not _PATHLIKE.search(text):
+            continue
+        if key in _EXECUTABLE_KEYS and ntpath.basename(text.strip()).lower() == SOLIDWORKS_IMAGE:
             continue
         resolved = resolve_like_server(text, roots[0])
         if resolved is None or not path_allowed(resolved, roots):
@@ -265,6 +283,10 @@ def check_arguments(name: str, arguments: dict, roots: list[str], owner_of, clie
     params = tool_params(arguments)
     if name == "solidworks_connect" and params.get("launch_new_instance"):
         own = [pid for pid, owner in (leased or {}).items() if owner == client]
+        if own and own[0] == failed_launch:
+            raise GuardError("GATEWAY_FAILED_LAUNCH_STILL_RUNNING",
+                             f"your last launch started SOLIDWORKS process {own[0]} but could not attach to it; "
+                             + failed_launch_advice(own[0]))
         if own:
             # A second launch would leave the first SOLIDWORKS running without an owner (and outside the node limit).
             raise GuardError("GATEWAY_ALREADY_HAS_SOLIDWORKS",
@@ -284,6 +306,11 @@ def check_arguments(name: str, arguments: dict, roots: list[str], owner_of, clie
             raise GuardError("GATEWAY_LAUNCH_REQUIRES_RECEIPT",
                              "on a shared node new SOLIDWORKS instances start only with launch_mode='executable' "
                              "and a startup_receipt_path in the workspace")
+
+
+def failed_launch_advice(pid: int) -> str:
+    return (f"try solidworks_connect(process_id={pid}) once more, or end it with close_failed_launch(process_id={pid}) "
+            "and launch again with a new receipt")
 
 
 # ---------------------------------------------------------------- leases
@@ -312,11 +339,141 @@ def process_create_time(pid: int) -> float | None:
         kernel.CloseHandle(handle)
 
 
+def process_image(pid: int) -> str | None:
+    """@brief Full image path of a live process (Windows), None if it is gone or unreadable."""
+    if os.name != "nt":
+        return None
+    import ctypes
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    handle = kernel.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return None
+    handle = wintypes.HANDLE(handle)
+    try:
+        return _image_of(kernel, handle)
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def _image_of(kernel, handle) -> str | None:
+    import ctypes
+    from ctypes import wintypes
+    size = wintypes.DWORD(32768)
+    text = ctypes.create_unicode_buffer(size.value)
+    return text.value if kernel.QueryFullProcessImageNameW(handle, 0, text, ctypes.byref(size)) else None
+
+
+def process_children(parent: int) -> list[int]:
+    """@brief Processes whose recorded parent is this process number (Windows); the parent may have ended since."""
+    if os.name != "nt":
+        return []
+    import ctypes
+    from ctypes import wintypes
+
+    class Entry(ctypes.Structure):  # PROCESSENTRY32W
+        _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD), ("th32ProcessID", wintypes.DWORD),
+                    ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+                    ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", wintypes.LONG), ("dwFlags", wintypes.DWORD),
+                    ("szExeFile", wintypes.WCHAR * 260)]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    snapshot = kernel.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
+    if snapshot in (None, wintypes.HANDLE(-1).value):
+        return []
+    snapshot = wintypes.HANDLE(snapshot)
+    found, entry = [], Entry(dwSize=ctypes.sizeof(Entry))
+    try:
+        more = kernel.Process32FirstW(snapshot, ctypes.byref(entry))
+        while more:
+            if entry.th32ParentProcessID == parent:
+                found.append(int(entry.th32ProcessID))
+            more = kernel.Process32NextW(snapshot, ctypes.byref(entry))
+    finally:
+        kernel.CloseHandle(snapshot)
+    return found
+
+
+def window_titles(pid: int) -> list[str] | None:
+    """@brief Titles of the visible top-level windows of a process on the gateway's desktop; None if they cannot be listed."""
+    if os.name != "nt":
+        return None
+    import ctypes
+    from ctypes import wintypes
+    user = ctypes.WinDLL("user32", use_last_error=True)
+    titles: list[str] = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def visit(window, _param):
+        owner = wintypes.DWORD()
+        user.GetWindowThreadProcessId(wintypes.HWND(window), ctypes.byref(owner))
+        if owner.value == pid and user.IsWindowVisible(wintypes.HWND(window)):
+            text = ctypes.create_unicode_buffer(1024)
+            user.GetWindowTextW(wintypes.HWND(window), text, 1024)
+            if text.value:
+                titles.append(text.value)
+        return True
+
+    return titles if user.EnumWindows(visit, 0) else None
+
+
+def end_process(pid: int, created: float, wait_seconds: float = 15.0) -> bool:
+    """@brief End exactly this SOLIDWORKS process. Creation time and image are checked on the handle that ends it, so a
+    reused process number is never hit. True when the process is gone."""
+    import ctypes
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    # PROCESS_TERMINATE | SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
+    handle = kernel.OpenProcess(0x0001 | 0x00100000 | 0x1000, False, int(pid))
+    if not handle:
+        error = ctypes.get_last_error()
+        if process_create_time(pid) is None:
+            return True
+        raise GuardError("GATEWAY_CLOSE_DENIED", f"process {pid} cannot be opened for closing (error {error})")
+    handle = wintypes.HANDLE(handle)
+    try:
+        times = [wintypes.FILETIME() for _ in range(4)]
+        if not kernel.GetProcessTimes(handle, *[ctypes.byref(t) for t in times]):
+            raise GuardError("GATEWAY_CLOSE_DENIED", f"the creation time of process {pid} is unreadable")
+        live = ((times[0].dwHighDateTime << 32) | times[0].dwLowDateTime) / 1e7 - 11644473600.0
+        image = _image_of(kernel, handle) or ""
+        if abs(live - created) >= 1.0 or ntpath.basename(image).lower() != SOLIDWORKS_IMAGE:
+            raise GuardError("GATEWAY_PROCESS_CHANGED", f"process {pid} is not the SOLIDWORKS process of your launch any more")
+        kernel.TerminateProcess(handle, 1)
+        return kernel.WaitForSingleObject(handle, int(wait_seconds * 1000)) == 0  # WAIT_OBJECT_0
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def launched_by(server_pid: int | None, server_created: float | None, since: float) -> int | None:
+    """@brief The SOLIDWORKS that a client's server process started since the launch began, None if there is none.
+
+    Windows keeps the parent of a process, so this needs neither the launch receipt (a file the client can write) nor
+    an answer from the server, and still works after the server or the gateway ended.
+    """
+    if server_pid is None or server_created is None:
+        return None
+    found = []
+    for pid in process_children(server_pid):
+        created = process_create_time(pid)
+        if created is None or created < max(server_created, since - 2.0):
+            continue  # ended, or started by an earlier process with the server's number, or before this launch
+        if ntpath.basename(process_image(pid) or "").lower() == SOLIDWORKS_IMAGE:
+            found.append((created, pid))
+    return max(found)[1] if found else None
+
+
 class Leases:
     """@brief SOLIDWORKS process → owning client, learnt from connect results; one owner per process.
 
     Saved to a JSON file with the process creation time, so a gateway restart keeps the owners and a reused PID
     (another process with the same number) is not handed to the old owner.
+    A launch that started SOLIDWORKS but failed to attach is leased too, as a failed launch: the client can attach to it
+    later or close it. Launches in flight are saved as well, so one cut off by a gateway restart can still be found.
+    Both are saved in rows without "pid", which releases before 2026-12-19 skip.
     """
 
     def __init__(self, path: str | None = None, create_time=process_create_time):
@@ -325,7 +482,10 @@ class Leases:
         self._mutex = threading.RLock()
         self._owner: dict[int, str] = {}
         self._created: dict[int, float | None] = {}
+        self._failed: set[int] = set()  # leased after a launch that could not attach
+        self._launches: dict[str, dict] = {}  # client → {server_pid, server_created, since} of a launch in flight
         self._path = path
+        self.save_error: str | None = None
         self._create_time = create_time
         if path and os.path.exists(path):
             try:
@@ -334,21 +494,44 @@ class Leases:
                 rows = []
             for row in rows if isinstance(rows, list) else []:
                 try:
-                    pid, client, created = int(row["pid"]), str(row["client"]), row.get("create_time")
-                except (KeyError, TypeError, ValueError):
+                    if "launch" in row:
+                        launch = row["launch"]
+                        self._launches[str(row["client"])] = {
+                            "server_pid": None if launch["server_pid"] is None else int(launch["server_pid"]),
+                            "server_created": None if launch["server_created"] is None else float(launch["server_created"]),
+                            "since": float(launch["since"])}
+                        continue
+                    failed = "failed_pid" in row
+                    pid, client, created = int(row["failed_pid" if failed else "pid"]), str(row["client"]), row.get("create_time")
+                except (AttributeError, KeyError, TypeError, ValueError):
                     continue
                 now = self._create_time(pid)
                 if now is not None and created is not None and abs(now - float(created)) < 1.0:
                     self._owner[pid], self._created[pid] = client, float(created)
+                    if failed:
+                        self._failed.add(pid)
             self._save()
 
     def _save(self) -> None:
         if not self._path:
             return
-        rows = [{"pid": p, "client": c, "create_time": self._created.get(p)} for p, c in self._owner.items()]
+        rows = [{"failed_pid" if p in self._failed else "pid": p, "client": c, "create_time": self._created.get(p)}
+                for p, c in self._owner.items()]
+        rows += [{"client": c, "launch": launch} for c, launch in self._launches.items()]
         tmp = self._path + ".tmp"
-        Path(tmp).write_text(json.dumps(rows), encoding="utf-8")
-        os.replace(tmp, self._path)
+        error = None
+        for attempt in range(3):  # an antivirus may hold the file for a moment
+            try:
+                Path(tmp).write_text(json.dumps(rows), encoding="utf-8")
+                os.replace(tmp, self._path)
+                self.save_error = None
+                return
+            except OSError as exc:
+                error = exc
+                time.sleep(0.05 * attempt)
+        # The owners in memory stay right; only a gateway restart would lose the change. A call must not fail for that.
+        self.save_error = f"{type(error).__name__}: {error}"
+        log(f"leases not saved: {self.save_error}")
 
     def owner_of(self, pid: int) -> str | None:
         return self._owner.get(pid)
@@ -365,31 +548,60 @@ class Leases:
             if now is None or (created is not None and abs(now - created) >= 1.0):
                 gone.append(pid)
         for pid in gone:
-            self._owner.pop(pid, None)
-            self._created.pop(pid, None)
+            self._forget(pid)
         if gone:
             self._save()
 
-    def claim(self, pid: int, client: str) -> None:
-        with self._mutex:
-            self._claim(pid, client)
+    def _forget(self, pid: int) -> None:
+        self._owner.pop(pid, None)
+        self._created.pop(pid, None)
+        self._failed.discard(pid)
 
-    def _claim(self, pid: int, client: str) -> None:
+    def claim(self, pid: int, client: str, failed_launch: bool = False) -> None:
+        with self._mutex:
+            self._claim(pid, client, failed_launch)
+
+    def _claim(self, pid: int, client: str, failed_launch: bool) -> None:
         owner = self._owner.get(pid)
         if owner is not None and owner != client:
             raise GuardError("GATEWAY_PROCESS_OWNED_BY_OTHER_CLIENT", f"process {pid} already belongs to another client")
         for other, name in list(self._owner.items()):
             if name == client and other != pid:
-                del self._owner[other]
-                self._created.pop(other, None)
+                self._forget(other)
         self._owner[pid] = client
         self._created[pid] = self._create_time(pid)
+        (self._failed.add if failed_launch else self._failed.discard)(pid)
         self._save()
+
+    def failed_launch_of(self, client: str) -> int | None:
+        """@brief SOLIDWORKS process of this client's launch that has never been attached to."""
+        with self._mutex:
+            pid = self.of_client(client)
+            return pid if pid in self._failed else None
+
+    def created(self, pid: int) -> float | None:
+        return self._created.get(pid)
+
+    def begin_launch(self, client: str, server: tuple[int, float] | None) -> None:
+        with self._mutex:
+            pid, created = server or (None, None)
+            self._launches[client] = {"server_pid": pid, "server_created": created, "since": time.time()}
+            self._save()
+
+    def launch_of(self, client: str) -> dict | None:
+        return self._launches.get(client)
+
+    def launching_clients(self) -> set[str]:
+        return set(self._launches)
+
+    def end_launch(self, client: str) -> None:
+        with self._mutex:
+            if self._launches.pop(client, None) is not None:
+                self._save()
 
     def release(self, pid: int) -> None:
         with self._mutex:
-            self._owner.pop(pid, None)
-            self._created.pop(pid, None)
+            self._forget(pid)
             self._save()
 
     def of_client(self, client: str) -> int | None:
@@ -469,6 +681,7 @@ class Child:
         self.rebind_checked = False
         self.rebind: dict | None = None
         self.bound_pid: int | None = None  # SOLIDWORKS process this server is bound to, as seen by the gateway
+        self.server: tuple[int, float] | None = None  # (process number, creation time) of the server itself
         self.retire = False  # client settings changed: replaced by a new server once the call in flight is done
         self._ready = anyio.Event()
         self._stop = anyio.Event()
@@ -478,7 +691,8 @@ class Child:
         try:
             async with stdio_client(self.params) as (read, write):
                 async with ClientSession(read, write) as session:
-                    await session.initialize()
+                    with anyio.fail_after(SERVER_START_SECONDS):
+                        await session.initialize()
                     self.session = session
                     self._ready.set()
                     await self._stop.wait()
@@ -542,7 +756,7 @@ class Gateway:
         self.leases = Leases(os.path.join(config.workspace_root, "leases.json"))
         self.children: dict[str, Child] = {}
         self.tools_cache: list[types.Tool] | None = None
-        self.launching: set[str] = set()
+        self.launching: dict[str, dict] = {}  # client → {"started", "wait_seconds"} of a launch call in flight
         self._tg: anyio.abc.TaskGroup | None = None
         self.started = time.time()
         self.clients_error: str | None = None
@@ -577,7 +791,7 @@ class Gateway:
             clients = merge_clients(self._inline, load_clients_file(self.config.clients_file))
         except (ValueError, KeyError, TypeError) as exc:
             self.clients_error = f"{self.config.clients_file}: {exc}; previous clients kept"
-            print(self.clients_error, file=sys.stderr, flush=True)
+            log(self.clients_error)
             return
         self._clients_stamp = stamp
         self.clients_error = None
@@ -633,6 +847,10 @@ class Gateway:
 
     async def reap_idle(self) -> None:
         while True:
+            try:
+                await anyio.to_thread.run_sync(self._settle_interrupted)
+            except Exception as exc:  # noqa: BLE001 - an error here would end the task group every session runs in
+                log(f"interrupted launches not settled: {type(exc).__name__}: {exc}")
             await anyio.sleep(60)
             now = time.monotonic()
             for name, child in list(self.children.items()):
@@ -657,7 +875,11 @@ class Gateway:
         if name == "solidworks_connect":
             # The gateway reads the bound process from the answer: always JSON, whatever the client asked for.
             arguments = {**arguments, "params": {**tool_params(arguments), "response_format": "json"}}
+        failed: int | None = None
+        sent = answered = False
         try:
+            if client.name not in self.launching and self.leases.launch_of(client.name):
+                await anyio.to_thread.run_sync(self._settle_launch, client.name)
             if name in GATEWAY_TOOLS:  # file and process I/O: off the event loop
                 return _json_result(await anyio.to_thread.run_sync(self.gateway_tool, client, name, arguments))
             if name == "solidworks_run_draft" and not client.allow_drafts:
@@ -667,9 +889,19 @@ class Gateway:
             launching = name == "solidworks_connect" and bool(tool_params(arguments).get("launch_new_instance"))
             check_arguments(name, arguments, allowed_roots(self.config, client), self.leases.owner_of, client.name,
                             self.leases.snapshot(), self.config.max_solidworks,
-                            pending_launches=len(self.launching - {client.name}))
-            if launching:
-                self.launching.add(client.name)  # same event-loop step as the check: no other launch slips in
+                            pending_launches=len((set(self.launching) | self.leases.launching_clients()) - {client.name}),
+                            failed_launch=self.leases.failed_launch_of(client.name))
+            if launching and client.name in self.launching:
+                raise GuardError("GATEWAY_LAUNCH_IN_PROGRESS",
+                                 "your previous solidworks_connect launch has not answered yet; do not start another. "
+                                 "node_status shows it as launch_in_progress with its process")
+            if launching and self.leases.launch_of(client.name):
+                raise GuardError("GATEWAY_LAUNCH_IN_PROGRESS",
+                                 "your previous launch was cut off from the node's gateway and its server may still start "
+                                 "SOLIDWORKS; ask node_status in a minute: it then shows the process or lets you launch")
+            if launching:  # same event-loop step as the check: no other launch slips in
+                self.launching[client.name] = {"started": time.monotonic(),
+                                               "wait_seconds": _number(tool_params(arguments).get("wait_seconds"), 5.0)}
             try:
                 # A connect is never cut halfway: a launched SOLIDWORKS must end up leased to its client.
                 with anyio.CancelScope(shield=name == "solidworks_connect"):
@@ -689,9 +921,14 @@ class Gateway:
                                 raise GuardError("GATEWAY_PROCESS_GONE",
                                                  f"your SOLIDWORKS process {gone} is no longer running; start a new one "
                                                  "with solidworks_connect(launch_new_instance=true, ...)")
+                        if launching:
+                            self.leases.begin_launch(client.name, await self._identify(child))
                         child.last_used = time.monotonic()
+                        sent = True
                         result = await child.call(name, arguments)
+                        answered = True
                         child.last_used = time.monotonic()
+                        self._note_attached(client.name, child, name, result)
                     if name == "solidworks_connect" and not result.isError:
                         pid = bound_pid_from_result(result)
                         if pid is not None:
@@ -703,18 +940,113 @@ class Gateway:
                                 child.stop()
                                 raise
             finally:
-                self.launching.discard(client.name)
+                if launching:
+                    try:
+                        failed = self._settle_launch(client.name, answered or not sent)
+                    finally:
+                        self.launching.pop(client.name, None)
         except GuardError as exc:
             return _json_result({"status": "error", "error_code": exc.code, "message": str(exc)}, is_error=True)
         except (ServerStopped, RuntimeError) as exc:
-            return _json_result({"status": "error", "error_code": "GATEWAY_SERVER_STOPPED", "message": str(exc)},
-                                is_error=True)
+            return _json_result({"status": "error", "error_code": "GATEWAY_SERVER_STOPPED", "message": str(exc),
+                                 **_failed_launch_note(failed)}, is_error=True)
         exited = exited_pid_from_result(name, result)
         if exited is not None:
             self.leases.release(exited)
             if child.bound_pid == exited:
                 child.bound_pid = None
-        return _annotate(result, self.node_name(), client.name)
+        return _annotate(result, self.node_name(), client.name, _failed_launch_note(failed))
+
+    async def _identify(self, child: Child) -> tuple[int, float] | None:
+        """@brief Process number and creation time of a client's server: the parent of every SOLIDWORKS it starts."""
+        if child.server is None:
+            pid = _json_object(await child.call("solidworks_runtime_status", {})).get("server_process_id")
+            created = process_create_time(pid) if type(pid) is int else None
+            if created is not None:
+                child.server = (pid, created)
+            else:
+                log(f"server process of {child.client.name} unknown: a failed launch cannot be kept for it")
+        return child.server
+
+    def _note_attached(self, client: str, child: Child, name: str, result: types.CallToolResult) -> None:
+        """@brief Answers of tools that worked in a failed launch's process prove that the server attached to it.
+
+        Such answers carry runtime_identity; a tool that only looks at a process from outside repeats its number without it."""
+        pid = self.leases.failed_launch_of(client)
+        if pid is None or name == "solidworks_connect":
+            return
+        answer = _json_object(result)
+        if answer.get("process_id") == pid and "runtime_identity" in answer:
+            self.leases.claim(pid, client)
+            child.bound_pid = pid
+
+    def _settle_launch(self, client: str, answered: bool = False) -> int | None:
+        """@brief After a launch: a SOLIDWORKS it started but did not attach to stays with the client as a failed launch.
+
+        answered: the server finished the launch call or never got it. Otherwise (server stopped, gateway restarted) the server may still
+        be about to start SOLIDWORKS, so the launch stays open until it does, ends, or PENDING_LAUNCH_SECONDS pass.
+        Returns the process of a failed launch."""
+        launch = self.leases.launch_of(client)
+        if launch is None:
+            return None
+        if self.leases.of_client(client) is None:
+            pid = launched_by(**launch)
+            if pid is not None and self.leases.owner_of(pid) is None:
+                self.leases.claim(pid, client, failed_launch=True)
+                self.leases.end_launch(client)
+                log(f"failed launch of {client}: SOLIDWORKS process {pid} kept for it")
+                return pid
+            server, created = launch["server_pid"], launch["server_created"]
+            alive = process_create_time(server) if server is not None else None
+            if (not answered and alive is not None and abs(alive - created) < 1.0
+                    and time.time() - launch["since"] < PENDING_LAUNCH_SECONDS):
+                return None
+        self.leases.end_launch(client)
+        return None
+
+    def _settle_interrupted(self) -> None:
+        for client in self.leases.launching_clients() - set(self.launching):
+            self._settle_launch(client)
+
+    def _launch_in_progress(self, client: str) -> dict | None:
+        call, launch = self.launching.get(client), self.leases.launch_of(client)
+        if call is None and launch is None:
+            return None
+        seconds = time.monotonic() - call["started"] if call else time.time() - launch["since"]
+        return {"process_id": launched_by(**launch) if launch else None, "seconds": round(seconds),
+                **({} if call else {"cut_off_from_gateway": True})}
+
+    def close_failed_launch(self, client: str, pid: Any) -> dict:
+        """@brief End the SOLIDWORKS process of the client's own launch that was never attached to: a failed launch, or
+        one whose call hangs (SOLIDWORKS waits in a dialog) well past its wait_seconds."""
+        mine, created, call = self.leases.failed_launch_of(client), None, self.launching.get(client)
+        if mine is not None:
+            created = self.leases.created(mine)
+        elif call is not None:
+            mine = (self._launch_in_progress(client) or {}).get("process_id")
+            left = call["wait_seconds"] + STUCK_LAUNCH_MARGIN_SECONDS - (time.monotonic() - call["started"])
+            if mine is not None and pid == mine and left > 0:
+                raise GuardError("GATEWAY_LAUNCH_IN_PROGRESS",
+                                 f"the launch of process {pid} is still running; if it does not answer, close it in {round(left)} s")
+            created = process_create_time(mine) if mine is not None else None
+        if type(pid) is not int or mine is None or pid != mine:
+            raise GuardError("GATEWAY_NOT_A_FAILED_LAUNCH",
+                             f"process {pid!r} is not a failed launch of yours ("
+                             + (f"yours is {mine}" if mine else "you have none") + "); a SOLIDWORKS you are attached to is "
+                             "closed with solidworks_exit_empty_session")
+        titles = window_titles(pid)
+        if titles is None or created is None:
+            raise GuardError("GATEWAY_STATE_UNKNOWN", f"the windows or the creation time of process {pid} cannot be read; not closed")
+        documents = [t for t in titles if _DOCUMENT_TITLE.search(t)]
+        if documents:
+            raise GuardError("GATEWAY_PROCESS_HAS_DOCUMENT",
+                             f"process {pid} shows an open document ({documents[0]}): someone works in it on the node; not closed")
+        gone = end_process(pid, created)
+        if gone and self.leases.owner_of(pid) == client:
+            self.leases.release(pid)
+        log(f"failed launch of {client}: SOLIDWORKS process {pid} " + ("ended" if gone else "asked to end, still running"))
+        return {"status": "ok" if gone else "error", "process_id": pid, "process_exit_verified": gone, "window_titles": titles,
+                **({} if gone else {"error_code": "GATEWAY_CLOSE_NOT_FINISHED", "message": "the process has not ended yet; call again"})}
 
     async def _rebind(self, client: ClientConfig, child: Child, session: ClientSession, name: str) -> None:
         """@brief A new server process of a client that still owns a SOLIDWORKS process (gateway restart, idle stop)
@@ -729,6 +1061,7 @@ class Gateway:
             child.rebind = {"process_id": pid, "ok": ok}
             if ok:
                 child.bound_pid = pid
+                self.leases.claim(pid, client.name)  # attached: no longer a failed launch
         except Exception as exc:  # noqa: BLE001 - the forwarded call reports the binding state itself
             child.rebind = {"process_id": pid, "ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
@@ -742,11 +1075,16 @@ class Gateway:
             return {"status": "ok", "node": self.node_name(), "platform": platform.platform(), "release": self.config.release,
                     "client": client.name, "workspace": workspace, "uptime_seconds": round(time.time() - self.started),
                     "your_process_id": self.leases.of_client(client.name),
+                    **_failed_launch_note(self.leases.failed_launch_of(client.name)),
+                    **({"launch_in_progress": flight} if (flight := self._launch_in_progress(client.name)) else {}),
+                    **({"leases_not_saved": self.leases.save_error} if self.leases.save_error else {}),
                     "your_server_rebound": getattr(self.children.get(client.name), "rebind", None),
                     "solidworks_processes": _private_processes(solidworks_processes(self.leases.snapshot(), client.name)),
                     "active_clients": sum(1 for c in list(self.children.values()) if not c.stopping),
                     "max_solidworks": self.config.max_solidworks or None, "clients_file_ok": self.clients_error is None,
                     "drafts_allowed": client.allow_drafts}
+        if name == "close_failed_launch":
+            return self.close_failed_launch(client.name, tool_params(args).get("process_id"))
         if name == "workspace_list":
             sub = _safe_relative(args.get("subdir", ""))
             base = Path(workspace, sub)
@@ -861,9 +1199,29 @@ def _json_result(payload: dict, is_error: bool = False) -> types.CallToolResult:
                                 isError=is_error)
 
 
-def _annotate(result: types.CallToolResult, node: str, client: str) -> types.CallToolResult:
+def _number(value: Any, default: float) -> float:
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else default
+
+
+def _json_object(result: types.CallToolResult) -> dict:
+    """@brief The JSON object a tool answered with, {} if it answered something else."""
+    for item in result.content:
+        try:
+            data = json.loads(getattr(item, "text", "") or "")
+        except ValueError:
+            continue
+        if isinstance(data, dict):
+            return data
+    return {}
+
+
+def _failed_launch_note(pid: int | None) -> dict:
+    return {} if pid is None else {"your_failed_launch": {"process_id": pid, "advice": failed_launch_advice(pid)}}
+
+
+def _annotate(result: types.CallToolResult, node: str, client: str, extra: dict | None = None) -> types.CallToolResult:
     """@brief Add the node name to JSON results so a caller always sees where a call ran."""
-    content = []
+    content, extra = [], dict(extra or {})
     for item in result.content:
         text = getattr(item, "text", None)
         if text:
@@ -873,8 +1231,12 @@ def _annotate(result: types.CallToolResult, node: str, client: str) -> types.Cal
                 data = None
             if isinstance(data, dict):
                 data.setdefault("node", node)
+                data.update(extra)
+                extra = {}
                 item = types.TextContent(type="text", text=json.dumps(data, ensure_ascii=False))
         content.append(item)
+    if extra:  # no JSON object to put it into
+        content.append(types.TextContent(type="text", text=json.dumps(extra, ensure_ascii=False)))
     # Clients validate structuredContent of tools with an output schema: pass it through unchanged.
     return types.CallToolResult(content=content, isError=result.isError,
                                 structuredContent=getattr(result, "structuredContent", None),
@@ -885,6 +1247,9 @@ def gateway_tool_definitions() -> list[types.Tool]:
     return [
         types.Tool(name="node_status", description="This SOLIDWORKS node: host, release, your workspace, your process and the SOLIDWORKS processes on the node with their owners. Read-only.",
                    inputSchema={"type": "object", "properties": {}, "additionalProperties": False}),
+        types.Tool(name="close_failed_launch", description="End the SOLIDWORKS process of your own solidworks_connect launch that started but could not be attached to (SW_EXECUTABLE_LAUNCH_UNCERTAIN); node_status shows it as your_failed_launch. Also ends a launch that hangs long past its wait_seconds (launch_in_progress). Refused for any other process and while a document is open in it.",
+                   inputSchema={"type": "object", "properties": {"process_id": {"type": "integer", "minimum": 1}},
+                                "required": ["process_id"], "additionalProperties": False}),
         types.Tool(name="workspace_upload", description="Write a file (base64) into your workspace on the node; returns its absolute path for other tools. At most 2 MiB per call: send larger files in parts (offset = bytes sent so far, complete=false until the last part, sha256 of the whole file with the last part).",
                    inputSchema={"type": "object", "properties": {"name": {"type": "string", "description": "Relative path inside the workspace."},
                                 "content_base64": {"type": "string"}, "overwrite": {"type": "boolean", "default": False},

@@ -127,6 +127,149 @@ def test_check_arguments_node_limit():
     assert e.value.code == "GATEWAY_NODE_FULL"
 
 
+def test_executable_path_of_the_clients_own_process_is_not_a_file_argument():
+    roots, owner = ["C:\\work\\alice"], {222: "alice"}.get
+    ask = lambda path: {"params": {"process_id": 222, "expected_executable_path": path}}  # noqa: E731
+    g.check_arguments("solidworks_reconcile_owned_startup", ask("C:\\Program Files\\SW\\SLDWORKS.exe"), roots, owner, "alice")
+    with pytest.raises(g.GuardError) as e:
+        g.check_arguments("solidworks_reconcile_owned_startup", ask("C:\\Windows\\regedit.exe"), roots, owner, "alice")
+    assert e.value.code == "GATEWAY_PATH_OUTSIDE_ROOTS"
+
+
+def test_launch_over_a_failed_launch_says_how_to_go_on():
+    launch = {"params": {"launch_new_instance": True, "launch_mode": "executable",
+                         "startup_receipt_path": "C:\\work\\alice\\r.json"}}
+    mine = {20: "alice"}
+    with pytest.raises(g.GuardError) as e:
+        g.check_arguments("solidworks_connect", launch, ["C:\\work\\alice"], mine.get, "alice", mine, 3, failed_launch=20)
+    assert e.value.code == "GATEWAY_FAILED_LAUNCH_STILL_RUNNING" and "close_failed_launch(process_id=20)" in str(e.value)
+
+
+def test_launch_is_proven_by_the_parent_process(monkeypatch):
+    sw, other = "C:\\Program Files\\SW\\SLDWORKS.exe", "C:\\Windows\\explorer.exe"
+    table = {70: (900.0, sw), 71: (1001.0, other), 72: (1002.0, sw), 73: (1005.0, sw), 74: (None, sw)}
+    monkeypatch.setattr(g, "process_children", lambda parent: list(table) if parent == 5 else [])
+    monkeypatch.setattr(g, "process_create_time", lambda pid: table[pid][0])
+    monkeypatch.setattr(g, "process_image", lambda pid: table[pid][1])
+    assert g.launched_by(5, 500.0, 1000.0) == 73  # the newest SOLIDWORKS of this server since the launch began
+    table.pop(73)
+    assert g.launched_by(5, 500.0, 1000.0) == 72
+    table.pop(72)
+    assert g.launched_by(5, 500.0, 1000.0) is None  # only an older one, another program and an ended one are left
+    table[75] = (1003.0, sw)
+    assert g.launched_by(5, 1004.0, 1000.0) is None  # started by an earlier process that had the server's number
+    assert g.launched_by(6, 500.0, 1000.0) is None and g.launched_by(None, None, 1000.0) is None
+
+
+def test_document_is_recognised_in_the_window_title():
+    for title in ("SOLIDWORKS Design Premium 2026 SP4.1 - [Part1 *]", "SOLIDWORKS Design Premium 2026 SP4.1 - Деталь1"):
+        assert g._DOCUMENT_TITLE.search(title), title
+    for title in ("SOLIDWORKS Design Premium 2026 SP4.1", "splash", "SOLIDWORKS"):
+        assert not g._DOCUMENT_TITLE.search(title), title
+
+
+def test_failed_launch_lease_survives_restart_and_ends_on_attach(tmp_path):
+    path, alive = str(tmp_path / "leases.json"), {10: 1000.0, 20: 2000.0}
+    leases = g.Leases(path, create_time=alive.get)
+    leases.claim(10, "alice", failed_launch=True)
+    leases.claim(20, "bob")
+    leases.begin_launch("carol", (5, 500.0))
+    rows = json.loads(Path(path).read_text(encoding="utf-8"))
+    assert [r["client"] for r in rows if "pid" in r] == ["bob"]  # an older release skips the other rows on rollback
+    again = g.Leases(path, create_time=alive.get)
+    assert again.failed_launch_of("alice") == 10 and again.of_client("alice") == 10 and again.failed_launch_of("bob") is None
+    assert again.launch_of("carol")["server_pid"] == 5
+    again.claim(10, "alice")  # attached after all
+    assert again.failed_launch_of("alice") is None and g.Leases(path, create_time=alive.get).failed_launch_of("alice") is None
+    again.claim(10, "alice", failed_launch=True)
+    alive.pop(10)
+    assert again.failed_launch_of("alice") is None and again.of_client("alice") is None
+
+
+def test_launch_cut_off_by_a_restart_is_found_later(tmp_path, monkeypatch):
+    now = time.time()
+    alive, children = {5: now - 60}, []
+    monkeypatch.setattr(g, "process_create_time", lambda pid: alive.get(pid))
+    monkeypatch.setattr(g, "process_children", lambda parent: list(children))
+    monkeypatch.setattr(g, "process_image", lambda pid: "C:\\SW\\SLDWORKS.exe")
+    g.Gateway(config(tmp_path)).leases.begin_launch("alice", (5, now - 60))
+    gw = g.Gateway(config(tmp_path))  # restarted while the launch was running
+    gw.leases._create_time = lambda pid: alive.get(pid)
+    launch = {"params": {"launch_new_instance": True, "launch_mode": "executable", "startup_receipt_path": "r.json"}}
+    alice, bob = gw.config.clients
+    answer = lambda client, name, args: json.loads(asyncio.run(gw.call_tool(client, name, args)).content[0].text)  # noqa: E731
+    assert answer(alice, "solidworks_connect", launch)["error_code"] == "GATEWAY_LAUNCH_IN_PROGRESS"  # r1 may still start
+    assert answer(alice, "node_status", {})["launch_in_progress"]["cut_off_from_gateway"] is True
+    gw.config.max_solidworks = 1
+    assert answer(bob, "solidworks_connect", launch)["error_code"] == "GATEWAY_NODE_FULL"  # it counts for the others
+    alive[77] = time.time()
+    children.append(77)
+    gw._settle_interrupted()  # alice need not call again
+    assert gw.leases.failed_launch_of("alice") == 77 and gw.leases.launch_of("alice") is None
+    gw.leases.begin_launch("bob", (6, now))  # its server has ended without starting SOLIDWORKS
+    children.clear()
+    gw._settle_interrupted()
+    assert gw.leases.launch_of("bob") is None and gw.leases.of_client("bob") is None
+
+
+class FullDisk:
+    def write(self, *_args):
+        raise OSError(28, "No space left on device")
+
+    flush = write
+
+
+def test_full_disk_fails_no_call_and_does_not_stop_the_reaper(tmp_path, monkeypatch):
+    gw = g.Gateway(config(tmp_path))
+    monkeypatch.setattr(g.os, "replace", FullDisk().write)
+    monkeypatch.setattr(g.sys, "stderr", FullDisk())  # the gateway log is on the same disk
+    gw.leases.begin_launch("bob", (1, 1.0))
+
+    async def reap():
+        with g.anyio.move_on_after(1.0) as scope:
+            await gw.reap_idle()
+        return scope.cancelled_caught  # still running when the time was up
+
+    assert asyncio.run(reap()) is True
+    monkeypatch.setattr(gw, "_settle_interrupted", FullDisk().write)
+    assert asyncio.run(reap()) is True
+    gw.leases._create_time = lambda pid: 1.0
+    gw.leases.claim(10, "alice")
+    assert gw.leases.of_client("alice") == 10
+    assert "No space left" in gw.gateway_tool(gw.config.clients[0], "node_status", {})["leases_not_saved"]
+    monkeypatch.undo()
+    gw.leases.claim(10, "alice")
+    assert gw.leases.save_error is None
+
+
+def test_launch_that_never_reached_the_server_leaves_nothing_behind(tmp_path, monkeypatch):
+    gw = g.Gateway(config(tmp_path))
+    launch = {"params": {"launch_new_instance": True, "launch_mode": "executable", "startup_receipt_path": "r.json"}}
+
+    class Dead(g.Child):
+        async def ready(self):
+            return None
+
+        async def call(self, name, _arguments):
+            assert name == "solidworks_runtime_status"
+            raise RuntimeError("no answer")
+
+    async def child(client):
+        return Dead(client, None)
+
+    monkeypatch.setattr(gw, "child", child)
+    begin = gw.leases.begin_launch
+    for broken in (None, lambda *_args: (begin("alice", (g.os.getpid(), 1.0)), 1 / 0)):
+        if broken:  # the record is there, the call was not sent
+            monkeypatch.setattr(gw, "_identify", lambda _child: asyncio.sleep(0))
+            monkeypatch.setattr(gw.leases, "begin_launch", broken)
+        try:
+            asyncio.run(gw.call_tool(gw.config.clients[0], "solidworks_connect", launch))
+        except ZeroDivisionError:
+            pass
+        assert not gw.launching and gw.leases.launch_of("alice") is None
+
+
 def _write_clients(path, pairs):
     path.write_text(json.dumps({"clients": [{"name": n, "token_sha256": g.token_digest(t)} for n, t in pairs]}),
                     encoding="utf-8")
@@ -490,3 +633,118 @@ def test_unknown_token_is_refused(running_gateway):
         except ConnectionError:
             time.sleep(0.5)
     assert status == 401
+
+
+def _failing_launch(gw, name, wait=0, kind=2010):
+    return {"params": {"launch_new_instance": True, "launch_mode": "executable", "version": kind, "wait_seconds": wait,
+                       "startup_receipt_path": str(Path(gw.config.workspace_root, "alice", name))}}
+
+
+@pytest.fixture
+def python_as_solidworks(running_gateway, monkeypatch):
+    """The fake SOLIDWORKS of the echo child is a Python process."""
+    gw, _url = running_gateway
+    gw.leases._create_time = g.process_create_time
+    monkeypatch.setattr(g, "SOLIDWORKS_IMAGE", Path(sys.executable).name.lower())
+    monkeypatch.setattr(g, "window_titles", lambda _pid: ["SOLIDWORKS Premium 2026"])
+
+
+@pytest.mark.skipif(not WIN, reason="Windows processes")
+def test_failed_launch_stays_with_its_client_and_can_be_closed(running_gateway, python_as_solidworks, monkeypatch):
+    gw, url = running_gateway
+    out = asyncio.run(_session_calls(url, "tok-a", [
+        ("solidworks_connect", _failing_launch(gw, "r1.json")), ("node_status", {}),
+        ("solidworks_connect", _failing_launch(gw, "r2.json"))]))
+    assert "close_failed_launch" in out[0]
+    assert out[1][1]["error_code"] == "SW_EXECUTABLE_LAUNCH_UNCERTAIN"
+    pid = out[1][1]["your_failed_launch"]["process_id"]
+    assert out[2][1]["your_failed_launch"]["process_id"] == pid == out[2][1]["your_process_id"]
+    assert out[3][1]["error_code"] == "GATEWAY_FAILED_LAUNCH_STILL_RUNNING"
+    other = asyncio.run(_session_calls(url, "tok-b", [("close_failed_launch", {"process_id": pid})]))
+    assert other[1][0] is True and other[1][1]["error_code"] == "GATEWAY_NOT_A_FAILED_LAUNCH"
+    for titles, code in ((["SOLIDWORKS Premium 2026 - Part1"], "GATEWAY_PROCESS_HAS_DOCUMENT"), (None, "GATEWAY_STATE_UNKNOWN")):
+        monkeypatch.setattr(g, "window_titles", lambda _pid, t=titles: t)
+        refused = asyncio.run(_session_calls(url, "tok-a", [("close_failed_launch", {"process_id": pid})]))
+        assert refused[1][1]["error_code"] == code and g.process_create_time(pid) is not None
+    monkeypatch.setattr(g, "window_titles", lambda _pid: [])
+    closed = asyncio.run(_session_calls(url, "tok-a", [("close_failed_launch", {"params": {"process_id": pid}}), ("node_status", {})]))
+    assert closed[1][1]["status"] == "ok" and closed[1][1]["process_exit_verified"] is True
+    assert g.process_create_time(pid) is None and "your_failed_launch" not in closed[2][1]
+
+
+@pytest.mark.skipif(not WIN, reason="Windows processes")
+def test_receipt_naming_a_foreign_process_gives_nothing(running_gateway, python_as_solidworks):
+    import os
+    import subprocess
+    gw, url = running_gateway
+    foreign = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    os.environ["ECHO_FOREIGN_PID"] = str(foreign.pid)
+    try:
+        out = asyncio.run(_session_calls(url, "tok-a", [
+            ("solidworks_connect", _failing_launch(gw, "r1.json", kind=2011)), ("close_failed_launch", {"process_id": foreign.pid}),
+            ("node_status", {})]))
+        assert "your_failed_launch" not in out[1][1] and out[2][1]["error_code"] == "GATEWAY_NOT_A_FAILED_LAUNCH"
+        assert out[3][1]["your_process_id"] is None and "launch_in_progress" not in out[3][1] and foreign.poll() is None
+    finally:
+        os.environ.pop("ECHO_FOREIGN_PID")
+        foreign.kill()
+
+
+@pytest.mark.skipif(not WIN, reason="Windows processes")
+def test_failed_launch_that_is_attached_after_all_is_an_ordinary_one(running_gateway, python_as_solidworks):
+    gw, url = running_gateway
+    for attach in (("solidworks_connect", "params"), ("work_in", None)):  # a connect, or any answer from that process
+        pid = asyncio.run(_session_calls(url, "tok-a", [("solidworks_connect", _failing_launch(gw, "r1.json"))]))[1][1]["your_failed_launch"]["process_id"]
+        try:
+            args = {"params": {"process_id": pid}} if attach[1] else {"process_id": pid}
+            looked = asyncio.run(_session_calls(url, "tok-a", [("look_at", {"process_id": pid})]))
+            assert looked[1][1]["process_id"] == pid == gw.leases.failed_launch_of("alice")  # seen, not attached
+            out = asyncio.run(_session_calls(url, "tok-a", [(attach[0], args), ("close_failed_launch", {"process_id": pid})]))
+            assert out[1][1]["status"] == "ok" and gw.leases.owner_of(pid) == "alice"
+            assert out[2][1]["error_code"] == "GATEWAY_NOT_A_FAILED_LAUNCH" and g.process_create_time(pid) is not None
+        finally:
+            g.end_process(pid, g.process_create_time(pid))
+
+
+@pytest.mark.skipif(not WIN, reason="Windows processes")
+def test_hung_launch_is_shown_and_can_be_ended(running_gateway, python_as_solidworks, monkeypatch):
+    gw, url = running_gateway
+
+    async def scenario():
+        first = asyncio.create_task(_session_calls(url, "tok-a", [("solidworks_connect", _failing_launch(gw, "r1.json", kind=2012))]))
+        for _ in range(300):  # until the first launch has started its process
+            if Path(gw.config.workspace_root, "alice", "r1.json").exists():
+                break
+            await asyncio.sleep(0.1)
+        started = time.monotonic()
+        second = await _session_calls(url, "tok-a", [("solidworks_connect", _failing_launch(gw, "r2.json")), ("node_status", {})])
+        took = time.monotonic() - started
+        pid = second[2][1]["launch_in_progress"]["process_id"]
+        early = await _session_calls(url, "tok-a", [("close_failed_launch", {"process_id": pid})])
+        monkeypatch.setattr(g, "STUCK_LAUNCH_MARGIN_SECONDS", 0.0)
+        ended = await _session_calls(url, "tok-a", [("close_failed_launch", {"process_id": pid})])
+        return second, took, early, ended, await asyncio.wait_for(first, 20)
+
+    second, took, early, ended, first = asyncio.run(scenario())
+    assert second[1][1]["error_code"] == "GATEWAY_LAUNCH_IN_PROGRESS" and took < 5
+    assert early[1][1]["error_code"] == "GATEWAY_LAUNCH_IN_PROGRESS" and ended[1][1]["status"] == "ok"
+    assert first[1][1]["error_code"] == "SW_EXECUTABLE_LAUNCH_UNCERTAIN" and "your_failed_launch" not in first[1][1]
+    assert not gw.launching and gw.leases.launch_of("alice") is None and gw.leases.of_client("alice") is None
+
+
+@pytest.mark.skipif(not WIN, reason="Windows processes")
+def test_end_process_refuses_a_reused_number_or_another_program(monkeypatch):
+    import subprocess
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        created = g.process_create_time(proc.pid)
+        with pytest.raises(g.GuardError) as e:
+            g.end_process(proc.pid, created)  # a Python, not SLDWORKS.exe
+        assert e.value.code == "GATEWAY_PROCESS_CHANGED"
+        monkeypatch.setattr(g, "SOLIDWORKS_IMAGE", Path(sys.executable).name.lower())
+        with pytest.raises(g.GuardError):
+            g.end_process(proc.pid, created - 100)
+        assert proc.poll() is None
+        assert g.end_process(proc.pid, created) is True
+    finally:
+        proc.kill()
