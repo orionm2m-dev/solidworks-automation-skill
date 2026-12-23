@@ -197,57 +197,77 @@ def collect_mass_properties(model, density_kg_m3=None):
     return result
 
 
-# swBodyType_e.swSolidBody; swDocumentTypes_e
+# swBodyType_e; swDocumentTypes_e
+SW_ALL_BODIES = -1
 SW_SOLID_BODY = 0
+SW_SHEET_BODY = 1
 _SW_DOC_PART = 1
 _SW_DOC_ASSEMBLY = 2
 # swComponentSuppressionState_e
 _SW_COMPONENT_SUPPRESSED = 0
 _SW_COMPONENT_LIGHTWEIGHT = (1, 4)
-# Components measured exactly before the rest fall back to their approximate boxes.
+# Time for exact measurement of one call, checked before each body (a body already started is finished); what is
+# left after it falls back to approximate boxes.
 _EXACT_BOX_TIME_BUDGET_S = 60.0
 
 
-def _extreme_point_m(body, direction):
-    """IBody2.GetExtremePoint: the point of the body farthest along ``direction``, metres, body coordinates.
+def _extreme_point_reader(body):
+    """IBody2.GetExtremePoint of one body as a function: direction -> farthest point, metres, body coordinates.
 
-    pywin32 objects are called late-bound with by-reference doubles (as ``sw_spring.exact_body_bounds_mm``);
-    other objects (test doubles) return ``(ok, x, y, z)``."""
-    direction = [float(value) for value in direction]
+    pywin32 objects are called late-bound with by-reference doubles (as ``sw_spring.exact_body_bounds_mm``); the
+    late-bound wrapper is made once per body, so the member lookup is not repeated for each direction. Other
+    objects (test doubles) return ``(ok, x, y, z)``."""
     ole = getattr(body, "_oleobj_", None)
     if ole is not None:
         import pythoncom
         from win32com.client import VARIANT, dynamic
 
-        values = [VARIANT(pythoncom.VT_BYREF | pythoncom.VT_R8, 0.0) for _ in range(3)]
-        ok = dynamic.DumbDispatch(ole, "Body").GetExtremePoint(*direction, *values)
-        point = [float(value.value) for value in values]
+        dispatch = dynamic.DumbDispatch(ole, "Body")
+
+        def call(direction):
+            values = [VARIANT(pythoncom.VT_BYREF | pythoncom.VT_R8, 0.0) for _ in range(3)]
+            ok = dispatch.GetExtremePoint(*direction, *values)
+            return ok, [float(value.value) for value in values]
     else:
-        ok, *point = body.GetExtremePoint(*direction)
-        point = [float(value) for value in point]
-    if not ok or len(point) != 3 or not all(math.isfinite(value) for value in point):
-        raise RuntimeError(f"GetExtremePoint{tuple(direction)} failed")
-    return point
+        def call(direction):
+            ok, *point = body.GetExtremePoint(*direction)
+            return ok, [float(value) for value in point]
+
+    def read(direction):
+        direction = [float(value) for value in direction]
+        ok, point = call(direction)
+        if not ok or len(point) != 3 or not all(math.isfinite(value) for value in point):
+            raise RuntimeError(f"GetExtremePoint{tuple(direction)} failed")
+        return point
+
+    return read
 
 
-def _exact_body_box_m(body, frame=None):
+def _check_deadline(deadline):
+    if deadline is not None and time.monotonic() > deadline:
+        raise TimeoutError("time limit for exact measurement reached")
+
+
+def _exact_body_box_m(body, frame=None, deadline=None):
     """Exact box [xmin, ymin, zmin, xmax, ymax, zmax] of one body, metres.
 
     ``frame`` = (rows, translation, scale) of IComponent2.Transform2: bodies of a component come in the component's
     own coordinates (checked on SOLIDWORKS 2026, also for components of subassemblies, whose transform is relative
     to the top assembly), a component point p maps to sum(p[i] * rows[i]) * scale + translation. The assembly
     direction d is asked as the component direction rows · d, and the extreme point is mapped back."""
+    _check_deadline(deadline)
+    extreme = _extreme_point_reader(body)
     box = [math.inf] * 3 + [-math.inf] * 3
     for axis in range(3):
         for sign in (-1.0, 1.0):
             direction = [0.0, 0.0, 0.0]
             direction[axis] = sign
             if frame is None:
-                coordinate = _extreme_point_m(body, direction)[axis]
+                coordinate = extreme(direction)[axis]
             else:
                 rows, translation, scale = frame
                 local = [sum(rows[i][k] * direction[k] for k in range(3)) for i in range(3)]
-                point = _extreme_point_m(body, local)
+                point = extreme(local)
                 coordinate = scale * sum(point[i] * rows[i][axis] for i in range(3)) + translation[axis]
             box[axis] = min(box[axis], coordinate)
             box[axis + 3] = max(box[axis + 3], coordinate)
@@ -276,57 +296,127 @@ def _component_frame(component):
     return [data[0:3], data[3:6], data[6:9]], data[9:12], data[12]
 
 
-def _exact_part_box_m(model, result):
-    """Exact box of the visible solid bodies of a part; None when the part has none."""
-    bodies = list(get_com_member(model, "GetBodies2", SW_SOLID_BODY, True) or [])
+def _measurable_bodies(owner, *visible_only):
+    """Solid and surface bodies of a part document (pass visible_only) or a component: both are measured exactly
+    (GetExtremePoint works on sheet bodies too, checked on SOLIDWORKS 2026)."""
+    return [body for body_type in (SW_SOLID_BODY, SW_SHEET_BODY)
+            for body in list(get_com_member(owner, "GetBodies2", body_type, *visible_only) or [])]
+
+
+def _unmeasurable_body_count(doc):
+    """Bodies of a part document that are neither solid nor surface: graphics (mesh) bodies of an imported STL.
+    SOLIDWORKS 2026 returns them only for swAllBodies without the visibility filter, and they are not measured
+    exactly, so their presence makes the box approximate. Only the configuration active in the document is seen."""
+    if doc is None:
+        return 0
+    every = len(get_com_member(doc, "GetBodies2", SW_ALL_BODIES, False) or [])
+    return max(0, every - len(_measurable_bodies(doc, False)))
+
+
+def _exact_part_box_m(model, result, time_budget_s=None):
+    """Exact box of the visible solid and surface bodies of a part; None when the part has none. Raises when it
+    also has graphics or mesh bodies, a body cannot be measured or the time runs out; the caller then falls back to
+    GetPartBox."""
+    bodies = _measurable_bodies(model, True)
+    others = _unmeasurable_body_count(model)
     if not bodies:
+        if others:
+            raise RuntimeError(f"only graphics or mesh bodies ({others}), they cannot be measured exactly")
         return None
+    if others:
+        raise RuntimeError(f"{others} graphics or mesh bodies cannot be measured exactly")
+    deadline = time.monotonic() + (_EXACT_BOX_TIME_BUDGET_S if time_budget_s is None else time_budget_s)
+    box = _union_box([_exact_body_box_m(body, deadline=deadline) for body in bodies])
     result["bodies_measured"] = len(bodies)
-    return _union_box([_exact_body_box_m(body) for body in bodies])
+    return box
 
 
-def _exact_assembly_box_m(model, result, time_budget_s=_EXACT_BOX_TIME_BUDGET_S):
-    """Box of the solid bodies of all part components (any level), assembly coordinates; None without bodies.
+def _component_suppression(component):
+    """swComponentSuppressionState_e of a component, or None when SOLIDWORKS does not say."""
+    state = _safe_member(component, "GetSuppression2")
+    return _safe_member(component, "GetSuppression") if state is None else state
+
+
+def _exact_assembly_box_m(model, result, time_budget_s=None):
+    """Box of the solid and surface bodies of all part components (any level), assembly coordinates; None when no
+    component gives a box.
 
     Suppressed components and envelopes are skipped, so origins and reference geometry of components do not widen
-    the box. A lightweight component, a failed measurement or running out of time falls back to the component's
-    approximate box and is listed in ``approximate_components``."""
-    started = time.monotonic()
-    boxes, approximate, measured, bodies_measured = [], [], 0, 0
+    the box; so are components with neither bodies nor a component box (empty parts, sketches only). A component
+    that is lightweight, has graphics or mesh bodies (alone or beside others), has an unknown state and no bodies,
+    fails to be measured or is reached after the time limit uses its approximate GetBox (``approximate_components``);
+    one that should have geometry but gives no valid box is listed in ``omitted_components``. Either makes the
+    result inexact."""
+    deadline = time.monotonic() + (_EXACT_BOX_TIME_BUDGET_S if time_budget_s is None else time_budget_s)
+    boxes, approximate, omitted, measured, bodies_measured = [], [], [], 0, 0
+    others_by_document = {}
+
+    def component_box(name, reason):
+        try:
+            boxes.append(_six(get_com_member(component, "GetBox", False, False)))
+            approximate.append(f"{name}: {reason}")
+        except Exception as box_exc:
+            omitted.append(f"{name}: {reason}; GetBox: {box_exc}")
+
     for component in list(get_com_member(model, "GetComponents", False) or []):
         name = str(_safe_member(component, "Name2", default="") or "")
+        state = _component_suppression(component)
+        if state == _SW_COMPONENT_SUPPRESSED:
+            continue
+        if bool(_safe_member(component, "IsEnvelope", default=False)):
+            continue
+        if list(_safe_member(component, "GetChildren", default=None) or []):
+            continue  # a subassembly: its components are listed themselves
         try:
-            if get_com_member(component, "GetSuppression2") == _SW_COMPONENT_SUPPRESSED:
+            if state in _SW_COMPONENT_LIGHTWEIGHT:
+                component_box(name, "lightweight")
                 continue
-            if bool(_safe_member(component, "IsEnvelope", default=False)):
-                continue
-            if list(_safe_member(component, "GetChildren", default=None) or []):
-                continue  # a subassembly: its components are listed themselves
-        except Exception:
-            pass
-        try:
-            if get_com_member(component, "GetSuppression2") in _SW_COMPONENT_LIGHTWEIGHT:
-                raise RuntimeError("lightweight")
-            if time.monotonic() - started > time_budget_s:
-                raise RuntimeError("time budget")
-            bodies = list(get_com_member(component, "GetBodies2", SW_SOLID_BODY) or [])
+            bodies = _measurable_bodies(component)
             if not bodies:
-                continue  # no solid geometry (empty part, surfaces only)
+                # Without bodies only the component box tells geometry from an empty part. Checked on SOLIDWORKS
+                # 2026: a part imported from STL (graphics body) reports no bodies as a component but has a GetBox;
+                # an empty part has no GetBox (None).
+                reason = ("suppression state unknown and no bodies" if state is None
+                          else "no solid or surface bodies (graphics or mesh)")
+                try:
+                    raw = list(get_com_member(component, "GetBox", False, False) or [])
+                except Exception as box_exc:
+                    omitted.append(f"{name}: {reason}; GetBox: {box_exc}")
+                    continue
+                if not raw and state is not None:
+                    continue  # no geometry at all: empty part, sketches or reference geometry only
+                try:
+                    boxes.append(_six(raw))
+                    approximate.append(f"{name}: {reason}")
+                except Exception as box_exc:
+                    omitted.append(f"{name}: {reason}; GetBox: {box_exc}")
+                continue
+            _check_deadline(deadline)
+            document = _safe_member(component, "GetModelDoc2")
+            # cached by path only: a document without one (never saved) is counted for each component
+            path = str(_safe_member(document, "GetPathName", default="") or "")
+            others = others_by_document.get(path) if path else None
+            if others is None:
+                others = _unmeasurable_body_count(document)
+                if path:
+                    others_by_document[path] = others
+            if others:
+                component_box(name, "graphics or mesh bodies besides solid or surface bodies")
+                continue
             frame = _component_frame(component)
-            boxes.append(_union_box([_exact_body_box_m(body, frame) for body in bodies]))
+            boxes.append(_union_box([_exact_body_box_m(body, frame, deadline) for body in bodies]))
             measured += 1
             bodies_measured += len(bodies)
         except Exception as exc:
-            try:
-                boxes.append(_six(get_com_member(component, "GetBox", False, False)))
-                approximate.append(f"{name}: {exc}")
-            except Exception as box_exc:
-                result["errors"].append(f"{name}: {exc}; GetBox: {box_exc}")
+            component_box(name, str(exc))
     result["components_measured"] = measured
     result["bodies_measured"] = bodies_measured
     if approximate:
         result["approximate_components_count"] = len(approximate)
         result["approximate_components"] = approximate[:20]
+    if omitted:
+        result["omitted_components_count"] = len(omitted)
+        result["omitted_components"] = omitted[:20]
     return _union_box(boxes)
 
 
@@ -334,10 +424,15 @@ def collect_bounding_box(model):
     """
     读取零件或装配体的包围盒（毫米）。
 
-    Exact extents come from IBody2.GetExtremePoint of the solid bodies along ±X/±Y/±Z (for an assembly: of every
-    part component, mapped to assembly coordinates). GetPartBox / GetBox are approximate: on tilted cylinders and
+    Exact extents come from IBody2.GetExtremePoint of the solid and surface bodies along ±X/±Y/±Z (for an
+    assembly: of every part component, mapped to assembly coordinates). GetPartBox / GetBox are approximate: on tilted cylinders and
     fillets they overstate the size by several millimetres, and an assembly box also takes in component origins.
-    They remain the fallback (``exact`` false, ``method`` "approximate") when no body can be measured.
+    They remain the fallback, with ``exact`` false: for a part (``method`` "approximate") when it has no visible
+    solid or surface body, has graphics or mesh bodies, a body fails or the time limit
+    ``_EXACT_BOX_TIME_BUDGET_S`` is reached (``exact_error`` says why, except for a part without any body);
+    for an assembly per component (``method`` "mixed" or "component_boxes", reasons in
+    ``approximate_components`` and ``omitted_components``), or as a whole ("approximate") when no component gives
+    a box.
 
     返回:
         dict: min_corner_mm / max_corner_mm / size_mm / diagonal_mm, method ("extreme_points", "mixed",
@@ -364,12 +459,15 @@ def collect_bounding_box(model):
     except Exception as exc:
         box = None
         result["exact_error"] = f"{type(exc).__name__}: {exc}"
+    omitted = result.get("omitted_components_count", 0)
+    if box is not None and omitted:
+        result["errors"].append(f"{omitted} component(s) gave no box and are left out of it (see omitted_components)")
     if box is not None:
-        approximate = result.get("approximate_components_count", 0)
-        # "mixed": some components fell back to their approximate boxes; "component_boxes": all of them did.
-        result["method"] = ("extreme_points" if not approximate
+        inexact = result.get("approximate_components_count", 0) + omitted
+        # "mixed": some components are approximate or missing; "component_boxes": none was measured exactly.
+        result["method"] = ("extreme_points" if not inexact
                             else "mixed" if result.get("components_measured") else "component_boxes")
-        result["exact"] = not approximate
+        result["exact"] = not inexact
     else:
         result["method"] = "approximate"
         try:
@@ -386,6 +484,11 @@ def collect_bounding_box(model):
     if len(values) < 6:
         result["errors"].append("包围盒未返回 6 个坐标值")
         return result
+    if result["method"] == "approximate" and omitted:
+        # SOLIDWORKS' own assembly box covers the components that gave no box of their own
+        result.pop("omitted_components_count")
+        result.pop("omitted_components", None)
+        result["exact_error"] = f"no component could be measured ({omitted} gave no box); SOLIDWORKS' assembly box used"
 
     scaled = [float(value) * _MM_PER_M for value in values[:6]]
     minimum, maximum = scaled[:3], scaled[3:6]

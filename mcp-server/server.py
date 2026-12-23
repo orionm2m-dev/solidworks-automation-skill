@@ -7842,10 +7842,14 @@ def solidworks_bounding_box(params: SolidWorksBoundingBoxInput = SolidWorksBound
     """Read the active part's or assembly's bounding box in millimetres.
 
     Useful for checking that a part fits a build envelope, pallet, or shipping box. The box is exact: extreme points
-    of the solid bodies along ±X/±Y/±Z (visible bodies of a part; assembly components mapped to assembly
-    coordinates; suppressed components, envelopes, component origins and reference geometry do not count).
-    exact=false marks a fallback to SOLIDWORKS' approximate box (no solid bodies, lightweight components - see
-    approximate_components), which can be several mm too large on tilted cylinders and fillets.
+    of the solid and surface bodies along ±X/±Y/±Z (visible bodies of a part; assembly components mapped to assembly
+    coordinates; suppressed components, envelopes, empty components, component origins and reference geometry do
+    not count). exact=false marks a fallback to SOLIDWORKS' approximate box - for a part without such bodies, with
+    graphics or mesh bodies (STL) or after the 60 s limit (exact_error says why), for assembly components that are
+    lightweight, graphics or mesh, or reached after the limit (approximate_components) - which can be several mm
+    too large on tilted cylinders and fillets; or components left out because they gave no box at all
+    (omitted_components; the box is then too small). Graphics bodies are found in the configuration that is active
+    in the part document.
     """
 
     def op():
