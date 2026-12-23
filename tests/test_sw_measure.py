@@ -155,6 +155,180 @@ def test_bounding_box_short_array_reports_error():
     assert any("6 个坐标" in item for item in result["errors"])
 
 
+# ------------------------------------------------------------ 精确包围盒（极值点）
+
+A45 = 0.5 ** 0.5
+
+
+class FakeCylinderBody:
+    """Cylinder body in its own coordinates: GetExtremePoint answers analytically, like IBody2 does."""
+
+    def __init__(self, start, end, radius, fail=False):
+        self.start, self.end, self.radius, self.fail = list(start), list(end), radius, fail
+        self.calls = 0
+
+    def GetExtremePoint(self, x, y, z):
+        self.calls += 1
+        if self.fail:
+            return (False, 0.0, 0.0, 0.0)
+        d = [x, y, z]
+        axis = [self.end[i] - self.start[i] for i in range(3)]
+        length = sum(v * v for v in axis) ** 0.5
+        u = [v / length for v in axis]
+        cap = self.end if sum(d[i] * axis[i] for i in range(3)) >= 0 else self.start
+        along = sum(d[i] * u[i] for i in range(3))
+        perp = [d[i] - along * u[i] for i in range(3)]
+        norm = sum(v * v for v in perp) ** 0.5
+        offset = [self.radius * v / norm for v in perp] if norm > 1e-12 else [0.0, 0.0, 0.0]
+        return (True, *[cap[i] + offset[i] for i in range(3)])
+
+
+class FakeBodyPart(FakeModel):
+    """Part with solid bodies; GetPartBox stays approximate (too large) on purpose."""
+
+    def __init__(self, bodies, box_m=None, **kwargs):
+        super().__init__(box_m=box_m or [-1.0, -1.0, -1.0, 1.0, 1.0, 1.0], **kwargs)
+        self._bodies = bodies
+        self.body_calls = []
+
+    def GetType(self):
+        return 1
+
+    def GetBodies2(self, body_type, visible_only):
+        self.body_calls.append((body_type, visible_only))
+        return None if self._bodies is None else tuple(self._bodies)
+
+
+class FakeBoxComponent:
+    def __init__(self, name, bodies=(), rows=((1, 0, 0), (0, 1, 0), (0, 0, 1)), translation=(0, 0, 0),
+                 suppression=2, envelope=False, children=(), box_m=(0, 0, 0, 0, 0, 0)):
+        self.Name2 = name
+        self._bodies, self._suppression, self._envelope = list(bodies), suppression, envelope
+        self._children, self._box = list(children), list(box_m)
+        data = [float(v) for row in rows for v in row] + [float(v) for v in translation] + [1.0, 0.0, 0.0, 0.0]
+        self.Transform2 = types.SimpleNamespace(ArrayData=data)
+
+    def GetSuppression2(self):
+        return self._suppression
+
+    def IsEnvelope(self):
+        return self._envelope
+
+    def GetChildren(self):
+        return tuple(self._children)
+
+    def GetBodies2(self, body_type):
+        assert self._suppression not in (0, 1, 4), "bodies of a suppressed or lightweight component were read"
+        return tuple(self._bodies) or None
+
+    def GetBox(self, include_ref_planes, include_sketches):
+        return list(self._box)
+
+
+class FakeBoxAssembly:
+    def __init__(self, components, box_m=(-9, -9, -9, 9, 9, 9)):
+        self._components, self._box = components, list(box_m)
+
+    def GetType(self):
+        return 2
+
+    def GetComponents(self, top_level_only):
+        assert top_level_only is False
+        return tuple(self._components)
+
+    def GetBox(self, options):
+        return list(self._box)
+
+
+def test_part_box_is_exact_on_a_tilted_cylinder():
+    """GetPartBox overstates tilted round geometry; the extreme points of the body give the true box."""
+    body = FakeCylinderBody([0, 0, 0], [0.05 * A45, 0, 0.05 * A45], 0.025)
+    model = FakeBodyPart([body])
+
+    result = sw_measure.collect_bounding_box(model)
+
+    r = 25 * A45
+    assert result["min_corner_mm"] == pytest.approx([-r, -25, -r], abs=1e-6)
+    assert result["max_corner_mm"] == pytest.approx([50 * A45 + r, 25, 50 * A45 + r], abs=1e-6)
+    assert (result["method"], result["exact"], result["bodies_measured"]) == ("extreme_points", True, 1)
+    assert model.body_calls == [(0, True)]
+    assert body.calls == 6
+    assert result["errors"] == []
+
+
+def test_assembly_box_maps_component_bodies_to_assembly_coordinates():
+    """Bodies of a component come in part coordinates (checked on a live assembly): rotated 45 deg about Y, moved to
+    (100, 50, 20) mm, a 25 mm cylinder 50 mm long gives this box, measured live as well."""
+    body = FakeCylinderBody([0, 0, 0], [0, 0, -0.05], 0.025)
+    component = FakeBoxComponent("bb_cyl-1", [body], rows=((A45, 0, -A45), (0, 1, 0), (A45, 0, A45)),
+                              translation=(0.1, 0.05, 0.02))
+
+    result = sw_measure.collect_bounding_box(FakeBoxAssembly([component]))
+
+    assert result["min_corner_mm"] == pytest.approx([46.967, 25.0, -33.033], abs=1e-3)
+    assert result["max_corner_mm"] == pytest.approx([117.6777, 75.0, 37.6777], abs=1e-3)
+    assert (result["method"], result["exact"], result["components_measured"]) == ("extreme_points", True, 1)
+
+
+def test_assembly_box_skips_suppressed_envelopes_subassemblies_and_empty_parts():
+    """A component without geometry must not pull its origin into the box."""
+    real = FakeBoxComponent("plate-1", [FakeCylinderBody([0, 0, 0], [0, 0, 0.004], 0.01)])
+    components = [
+        real,
+        FakeBoxComponent("suppressed-1", suppression=0, box_m=(-5, -5, -5, 5, 5, 5)),
+        FakeBoxComponent("envelope-1", [FakeCylinderBody([0, 0, 0], [0, 0, 1], 1)], envelope=True),
+        FakeBoxComponent("sub-1", children=[real], box_m=(-7, -7, -7, 7, 7, 7)),
+        FakeBoxComponent("empty-1", box_m=(-0.0048, 0, -0.0048, 0, 0, 0)),
+    ]
+
+    result = sw_measure.collect_bounding_box(FakeBoxAssembly(components))
+
+    assert result["min_corner_mm"] == pytest.approx([-10.0, -10.0, 0.0])
+    assert result["max_corner_mm"] == pytest.approx([10.0, 10.0, 4.0])
+    assert result["exact"] is True and result["components_measured"] == 1
+
+
+def test_assembly_lightweight_component_falls_back_to_its_approximate_box():
+    exact = FakeBoxComponent("a-1", [FakeCylinderBody([0, 0, 0], [0, 0, 0.01], 0.01)])
+    light = FakeBoxComponent("b-1", suppression=1, box_m=(0.0, 0.0, 0.0, 0.05, 0.02, 0.01))
+
+    result = sw_measure.collect_bounding_box(FakeBoxAssembly([exact, light]))
+
+    assert result["max_corner_mm"] == pytest.approx([50.0, 20.0, 10.0])
+    assert (result["method"], result["exact"], result["approximate_components_count"]) == ("mixed", False, 1)
+    assert result["approximate_components"][0].startswith("b-1: lightweight")
+
+
+def test_assembly_out_of_time_uses_component_boxes():
+    component = FakeBoxComponent("a-1", [FakeCylinderBody([0, 0, 0], [0, 0, 0.01], 0.01)],
+                              box_m=(-0.011, -0.011, -0.001, 0.011, 0.011, 0.011))
+    result = {"errors": []}
+
+    box = sw_measure._exact_assembly_box_m(FakeBoxAssembly([component]), result, time_budget_s=-1.0)
+
+    assert box == pytest.approx([-0.011, -0.011, -0.001, 0.011, 0.011, 0.011])
+    assert result["components_measured"] == 0 and result["approximate_components_count"] == 1
+
+
+def test_part_box_falls_back_when_an_extreme_point_fails():
+    model = FakeBodyPart([FakeCylinderBody([0, 0, 0], [0, 0, 0.01], 0.01, fail=True)],
+                         box_m=[0.0, 0.0, 0.0, 0.1, 0.06, 0.006])
+
+    result = sw_measure.collect_bounding_box(model)
+
+    assert result["size_mm"] == pytest.approx([100.0, 60.0, 6.0])
+    assert (result["method"], result["exact"]) == ("approximate", False)
+    assert "GetExtremePoint" in result["exact_error"]
+
+
+def test_part_without_solid_bodies_uses_part_box():
+    result = sw_measure.collect_bounding_box(FakeBodyPart(None, box_m=[0.0, 0.0, 0.0, 0.01, 0.02, 0.03]))
+
+    assert result["size_mm"] == pytest.approx([10.0, 20.0, 30.0])
+    assert (result["method"], result["exact"]) == ("approximate", False)
+    assert "exact_error" not in result
+
+
 # ------------------------------------------------------------ 质量属性
 
 def test_mass_properties_converted_to_engineering_units():

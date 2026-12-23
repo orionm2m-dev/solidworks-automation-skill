@@ -12,6 +12,7 @@ SolidWorks 测量与自检工具。
 from __future__ import annotations
 
 import math
+import time
 
 try:
     from .sw_connect import get_com_member
@@ -196,19 +197,151 @@ def collect_mass_properties(model, density_kg_m3=None):
     return result
 
 
+# swBodyType_e.swSolidBody; swDocumentTypes_e
+SW_SOLID_BODY = 0
+_SW_DOC_PART = 1
+_SW_DOC_ASSEMBLY = 2
+# swComponentSuppressionState_e
+_SW_COMPONENT_SUPPRESSED = 0
+_SW_COMPONENT_LIGHTWEIGHT = (1, 4)
+# Components measured exactly before the rest fall back to their approximate boxes.
+_EXACT_BOX_TIME_BUDGET_S = 60.0
+
+
+def _extreme_point_m(body, direction):
+    """IBody2.GetExtremePoint: the point of the body farthest along ``direction``, metres, body coordinates.
+
+    pywin32 objects are called late-bound with by-reference doubles (as ``sw_spring.exact_body_bounds_mm``);
+    other objects (test doubles) return ``(ok, x, y, z)``."""
+    direction = [float(value) for value in direction]
+    ole = getattr(body, "_oleobj_", None)
+    if ole is not None:
+        import pythoncom
+        from win32com.client import VARIANT, dynamic
+
+        values = [VARIANT(pythoncom.VT_BYREF | pythoncom.VT_R8, 0.0) for _ in range(3)]
+        ok = dynamic.DumbDispatch(ole, "Body").GetExtremePoint(*direction, *values)
+        point = [float(value.value) for value in values]
+    else:
+        ok, *point = body.GetExtremePoint(*direction)
+        point = [float(value) for value in point]
+    if not ok or len(point) != 3 or not all(math.isfinite(value) for value in point):
+        raise RuntimeError(f"GetExtremePoint{tuple(direction)} failed")
+    return point
+
+
+def _exact_body_box_m(body, frame=None):
+    """Exact box [xmin, ymin, zmin, xmax, ymax, zmax] of one body, metres.
+
+    ``frame`` = (rows, translation, scale) of IComponent2.Transform2: bodies of a component come in the component's
+    own coordinates (checked on SOLIDWORKS 2026, also for components of subassemblies, whose transform is relative
+    to the top assembly), a component point p maps to sum(p[i] * rows[i]) * scale + translation. The assembly
+    direction d is asked as the component direction rows · d, and the extreme point is mapped back."""
+    box = [math.inf] * 3 + [-math.inf] * 3
+    for axis in range(3):
+        for sign in (-1.0, 1.0):
+            direction = [0.0, 0.0, 0.0]
+            direction[axis] = sign
+            if frame is None:
+                coordinate = _extreme_point_m(body, direction)[axis]
+            else:
+                rows, translation, scale = frame
+                local = [sum(rows[i][k] * direction[k] for k in range(3)) for i in range(3)]
+                point = _extreme_point_m(body, local)
+                coordinate = scale * sum(point[i] * rows[i][axis] for i in range(3)) + translation[axis]
+            box[axis] = min(box[axis], coordinate)
+            box[axis + 3] = max(box[axis + 3], coordinate)
+    return box
+
+
+def _union_box(boxes):
+    """Union of [xmin, ymin, zmin, xmax, ymax, zmax] boxes; None for no boxes."""
+    boxes = [box for box in boxes if box is not None]
+    if not boxes:
+        return None
+    return [min(box[i] for box in boxes) for i in range(3)] + [max(box[i + 3] for box in boxes) for i in range(3)]
+
+
+def _six(values):
+    values = [float(value) for value in list(values or [])[:6]]
+    if len(values) != 6 or not all(math.isfinite(value) for value in values):
+        raise ValueError(f"bad box {values}")
+    return values
+
+
+def _component_frame(component):
+    data = [float(value) for value in list(get_com_member(get_com_member(component, "Transform2"), "ArrayData"))]
+    if len(data) < 13 or not all(math.isfinite(value) for value in data[:13]) or data[12] <= 0:
+        raise ValueError(f"bad component transform {data[:13]}")
+    return [data[0:3], data[3:6], data[6:9]], data[9:12], data[12]
+
+
+def _exact_part_box_m(model, result):
+    """Exact box of the visible solid bodies of a part; None when the part has none."""
+    bodies = list(get_com_member(model, "GetBodies2", SW_SOLID_BODY, True) or [])
+    if not bodies:
+        return None
+    result["bodies_measured"] = len(bodies)
+    return _union_box([_exact_body_box_m(body) for body in bodies])
+
+
+def _exact_assembly_box_m(model, result, time_budget_s=_EXACT_BOX_TIME_BUDGET_S):
+    """Box of the solid bodies of all part components (any level), assembly coordinates; None without bodies.
+
+    Suppressed components and envelopes are skipped, so origins and reference geometry of components do not widen
+    the box. A lightweight component, a failed measurement or running out of time falls back to the component's
+    approximate box and is listed in ``approximate_components``."""
+    started = time.monotonic()
+    boxes, approximate, measured, bodies_measured = [], [], 0, 0
+    for component in list(get_com_member(model, "GetComponents", False) or []):
+        name = str(_safe_member(component, "Name2", default="") or "")
+        try:
+            if get_com_member(component, "GetSuppression2") == _SW_COMPONENT_SUPPRESSED:
+                continue
+            if bool(_safe_member(component, "IsEnvelope", default=False)):
+                continue
+            if list(_safe_member(component, "GetChildren", default=None) or []):
+                continue  # a subassembly: its components are listed themselves
+        except Exception:
+            pass
+        try:
+            if get_com_member(component, "GetSuppression2") in _SW_COMPONENT_LIGHTWEIGHT:
+                raise RuntimeError("lightweight")
+            if time.monotonic() - started > time_budget_s:
+                raise RuntimeError("time budget")
+            bodies = list(get_com_member(component, "GetBodies2", SW_SOLID_BODY) or [])
+            if not bodies:
+                continue  # no solid geometry (empty part, surfaces only)
+            frame = _component_frame(component)
+            boxes.append(_union_box([_exact_body_box_m(body, frame) for body in bodies]))
+            measured += 1
+            bodies_measured += len(bodies)
+        except Exception as exc:
+            try:
+                boxes.append(_six(get_com_member(component, "GetBox", False, False)))
+                approximate.append(f"{name}: {exc}")
+            except Exception as box_exc:
+                result["errors"].append(f"{name}: {exc}; GetBox: {box_exc}")
+    result["components_measured"] = measured
+    result["bodies_measured"] = bodies_measured
+    if approximate:
+        result["approximate_components_count"] = len(approximate)
+        result["approximate_components"] = approximate[:20]
+    return _union_box(boxes)
+
+
 def collect_bounding_box(model):
     """
-    读取零件的包围盒。
+    读取零件或装配体的包围盒（毫米）。
 
-    参数:
-        model: IModelDoc2 对象（零件）。
+    Exact extents come from IBody2.GetExtremePoint of the solid bodies along ±X/±Y/±Z (for an assembly: of every
+    part component, mapped to assembly coordinates). GetPartBox / GetBox are approximate: on tilted cylinders and
+    fillets they overstate the size by several millimetres, and an assembly box also takes in component origins.
+    They remain the fallback (``exact`` false, ``method`` "approximate") when no body can be measured.
 
     返回:
-        dict，包含 min_corner_mm / max_corner_mm / size_mm / diagonal_mm。
-
-    说明:
-        ``GetPartBox(True)`` 返回模型坐标系下的 [xmin,ymin,zmin,xmax,ymax,zmax]；
-        装配体请使用 ``GetBox``，两者签名不同，此函数会自动选择。
+        dict: min_corner_mm / max_corner_mm / size_mm / diagonal_mm, method ("extreme_points", "mixed",
+        "component_boxes" or "approximate"), exact, errors.
     """
     result = {
         "units": "mm",
@@ -216,19 +349,38 @@ def collect_bounding_box(model):
         "max_corner_mm": None,
         "size_mm": None,
         "diagonal_mm": None,
+        "method": None,
+        "exact": False,
         "errors": [],
     }
 
     box = None
+    doc_type = _safe_member(model, "GetType")
     try:
-        member = getattr(model, "GetPartBox")
-        box = member(True)
-    except Exception:
+        if doc_type == _SW_DOC_PART:
+            box = _exact_part_box_m(model, result)
+        elif doc_type == _SW_DOC_ASSEMBLY:
+            box = _exact_assembly_box_m(model, result)
+    except Exception as exc:
+        box = None
+        result["exact_error"] = f"{type(exc).__name__}: {exc}"
+    if box is not None:
+        approximate = result.get("approximate_components_count", 0)
+        # "mixed": some components fell back to their approximate boxes; "component_boxes": all of them did.
+        result["method"] = ("extreme_points" if not approximate
+                            else "mixed" if result.get("components_measured") else "component_boxes")
+        result["exact"] = not approximate
+    else:
+        result["method"] = "approximate"
         try:
-            box = model.GetBox(0)
-        except Exception as exc:
-            result["errors"].append(f"包围盒读取失败: {exc}")
-            return result
+            member = getattr(model, "GetPartBox")
+            box = member(True)
+        except Exception:
+            try:
+                box = model.GetBox(0)
+            except Exception as exc:
+                result["errors"].append(f"包围盒读取失败: {exc}")
+                return result
 
     values = list(box or [])
     if len(values) < 6:
