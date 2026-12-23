@@ -7171,7 +7171,9 @@ class SolidWorksQueryFacesInput(ActiveDocumentInput):
 def solidworks_query_faces(params: SolidWorksQueryFacesInput) -> str:
     """List faces in a region of the active part: surface type, plane normal, axis and radius of cylinders/cones,
     sphere centre and radius, area and bounding box (mm). Read-only. For edges in a box use solidworks_list_edges
-    with endpoint_bounds_mm."""
+    with endpoint_bounds_mm. A face box is SOLIDWORKS' approximate one (IFace2.GetBox): on curved faces, especially
+    tilted cylinders and fillets, it can be several mm larger than the face; take exact extents from
+    solidworks_bounding_box or from planar faces."""
 
     def op():
         from scripts.sw_face_query import query_faces
@@ -7837,9 +7839,13 @@ def solidworks_mass_properties(params: SolidWorksMassPropertiesInput = SolidWork
     annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
 )
 def solidworks_bounding_box(params: SolidWorksBoundingBoxInput = SolidWorksBoundingBoxInput()) -> str:
-    """Read the active document's bounding box in millimetres.
+    """Read the active part's or assembly's bounding box in millimetres.
 
-    Useful for checking that a part fits a build envelope, pallet, or shipping box.
+    Useful for checking that a part fits a build envelope, pallet, or shipping box. The box is exact: extreme points
+    of the solid bodies along ±X/±Y/±Z (visible bodies of a part; assembly components mapped to assembly
+    coordinates; suppressed components, envelopes, component origins and reference geometry do not count).
+    exact=false marks a fallback to SOLIDWORKS' approximate box (no solid bodies, lightweight components - see
+    approximate_components), which can be several mm too large on tilted cylinders and fillets.
     """
 
     def op():
