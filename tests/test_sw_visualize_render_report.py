@@ -359,3 +359,120 @@ def test_render_error_after_setup_keeps_phase_timings(tmp_path, monkeypatch):
         v.run_visualize_render(sw, model, **args)
     assert "exactly one nonempty image" in str(e.value)
     assert {"addin_load", "view_setup", "render", "restore", "total"} <= set(e.value.timings_seconds)
+
+
+# ------------------------------------------------------------------ framing, projection, add-in thread, image size
+
+def test_zoom_box_is_refused_before_waiting_for_the_render_lock(monkeypatch):
+    """The add-in fits the whole model in its own camera: a box would be silently ignored, so it is refused."""
+    def must_not_run(*args, **kwargs):
+        raise AssertionError("nothing may run for an unsupported zoom box")
+
+    monkeypatch.setattr(r, "RenderLock", must_not_run)
+    monkeypatch.setattr(r, "prepare", must_not_run)
+    monkeypatch.setattr(v, "_render", must_not_run)
+    with pytest.raises(r.RendererError) as e:
+        v.run_visualize_render(object(), object(), process_id=100, expected_document_path="C:\\x.SLDPRT",
+                               output_dir="C:\\o", job_name="j", zoom_box_mm=[0, 0, 0, 1, 1, 1])
+    assert e.value.code == "VISUALIZE_FRAMING_UNSUPPORTED"
+    assert "solidworks_render_view" in e.value.suggestion
+
+
+def test_addin_thread_error_is_recognised_in_any_ui_language():
+    russian = Exception(-2146233087, None, ('Сбой выполнения OleInitialize для "-2147417850".', "PresentationCore",
+                                            None, 0, None))
+    english = Exception(-2146233087, None, ('OleInitialize failed for "-2147417850".', "PresentationCore", None, 0,
+                                            None))
+    assert v.is_addin_thread_error(russian) and v.is_addin_thread_error(english)
+    assert not v.is_addin_thread_error(Exception(-2147352567, "Exception occurred.", None, None))
+
+
+def _png(width, height):
+    import struct
+    return (b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR"
+            + struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0) + b"\0" * 4)
+
+
+@pytest.mark.parametrize("name,data,expected", [
+    ("a.png", _png(2400, 4000), (2400, 4000)),
+    ("a.bmp", b"BM" + b"\0" * 16 + __import__("struct").pack("<ii", 900, -700) + b"\0" * 30, (900, 700)),
+    ("a.jpg", b"\xff\xd8\xff\xe0" + __import__("struct").pack(">H", 16) + b"\0" * 14 + b"\xff\xc0"
+     + __import__("struct").pack(">HBHH", 17, 8, 600, 800) + b"\0" * 10, (800, 600)),
+    ("a.tif", b"II" + __import__("struct").pack("<HIH", 42, 8, 2) + __import__("struct").pack("<HHIHH", 256, 3, 1, 1234, 0)
+     + __import__("struct").pack("<HHII", 257, 4, 1, 567) + b"\0" * 4, (1234, 567)),
+    ("bad.png", b"image", None),
+])
+def test_image_size_reads_the_file_header(tmp_path, name, data, expected):
+    path = tmp_path / name
+    path.write_bytes(data)
+    assert v.image_size(path) == expected
+    assert v.image_size(tmp_path / "missing.png") is None
+
+
+class ThreadFailingManager(Manager):
+    def Render(self):
+        raise Exception(-2146233087, None, ('OleInitialize failed for "-2147417850".', "PresentationCore", None, 0,
+                                            None))
+
+
+class SizedManager(Manager):
+    def __init__(self, width, height):
+        super().__init__()
+        self.size = (width, height)
+
+    def Render(self):
+        options = self.RenderOptions
+        job = Path(options.OutputFolder) / options.JobName
+        job.mkdir()
+        (job / (options.JobName + ".png")).write_bytes(_png(*self.size))
+        return True
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="CreateTransform input is a Windows VARIANT")
+def test_addin_thread_failure_has_its_own_code_and_restores_everything(tmp_path, monkeypatch):
+    manager = ThreadFailingManager()
+    sw, model, args = _render_setup(tmp_path, monkeypatch, [], manager)
+    with pytest.raises(r.RendererError) as e:
+        v.run_visualize_render(sw, model, **args)
+    assert e.value.code == "VISUALIZE_ADDIN_THREAD" and "PresentationCore" in str(e.value)
+    assert "bump" in e.value.suggestion
+    assert manager.RenderOptions.JobName == "previous" and model.ActiveView.Orientation3 == "front"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="CreateTransform input is a Windows VARIANT")
+def test_perspective_false_says_it_is_not_a_parallel_projection(tmp_path, monkeypatch):
+    sw, model, args = _render_setup(tmp_path, monkeypatch, [], SizedManager(400, 400))
+    report = v.run_visualize_render(sw, model, perspective=False, width=400, height=400, **args)
+    assert report["status"] == "ok" and "projection" not in report
+    assert report["warnings"] == [v.PERSPECTIVE_WARNING]
+    assert report["image_px"] == [400, 400]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="CreateTransform input is a Windows VARIANT")
+def test_image_of_another_size_is_reported(tmp_path, monkeypatch):
+    sw, model, args = _render_setup(tmp_path, monkeypatch, [], SizedManager(410, 400))
+    report = v.run_visualize_render(sw, model, width=400, height=400, **args)
+    assert report["image_px"] == [410, 400]
+    assert report["warnings"] == ["image is 410 x 400 px, 400 x 400 was requested"]
+
+
+def test_image_size_finds_a_tiff_directory_at_the_end_of_a_large_file(tmp_path):
+    """libtiff writes the strips first and the directory last."""
+    import struct
+    strips = b"\0" * 300_000
+    offset = 8 + len(strips)
+    data = (b"MM" + struct.pack(">HI", 42, offset) + strips + struct.pack(">H", 2)
+            + struct.pack(">HHIHH", 256, 3, 1, 1200, 0) + struct.pack(">HHII", 257, 4, 1, 900) + b"\0" * 4)
+    path = tmp_path / "big.tif"
+    path.write_bytes(data)
+    assert v.image_size(path) == (1200, 900)
+
+
+def test_image_size_walks_large_jpeg_segments_and_fill_bytes(tmp_path):
+    import struct
+    app1 = b"\xff\xe1" + struct.pack(">H", 65535) + b"\0" * 65533
+    app2 = b"\xff\xe2" + struct.pack(">H", 3002) + b"\0" * 3000
+    sof = b"\xff\xff\xff\xc0" + struct.pack(">HBHH", 17, 8, 2400, 4000) + b"\0" * 10
+    path = tmp_path / "big.jpg"
+    path.write_bytes(b"\xff\xd8" + app1 + app2 + sof)
+    assert v.image_size(path) == (4000, 2400)

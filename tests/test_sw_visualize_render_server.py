@@ -71,3 +71,18 @@ def test_error_payload_keeps_timings(tool, monkeypatch):
 def test_errors_without_timings_are_unchanged():
     payload = json.loads(server._tool_error(ValueError("bad"), server.ResponseFormat.JSON))
     assert "timings_seconds" not in payload and payload["status"] == "error"
+
+
+def test_zoom_box_is_refused_at_once_with_a_specific_suggestion(tmp_path, monkeypatch):
+    def must_not_run(*args, **kwargs):
+        raise AssertionError("an unsupported zoom box must not wait for the SOLIDWORKS lock")
+
+    monkeypatch.setattr(server, "_run_locked", must_not_run)
+    document = tmp_path / "part.SLDPRT"
+    document.write_bytes(b"part")
+    params = server.SolidWorksVisualizeRenderInput(process_id=731, output_dir=str(tmp_path), job_name="hero",
+                                                   expected_document_path=str(document),
+                                                   zoom_box_mm=[0, 0, 0, 10, 10, 10])
+    result = json.loads(server.solidworks_visualize_render(params))
+    assert result["status"] == "error" and result["error_code"] == "VISUALIZE_FRAMING_UNSUPPORTED"
+    assert "solidworks_render_view" in result["suggestion"]

@@ -5,12 +5,12 @@
 """
 import ctypes
 import math
+import struct
 import ntpath
 import os
 import re
 import time
 from contextlib import ExitStack, contextmanager
-from itertools import product
 from pathlib import Path
 
 from scripts.sw_render_view import TOGGLE_HIDE_ALL_TYPES, view_rotation_data
@@ -19,6 +19,87 @@ ADDIN_PROGID = "SolidWorks.Visualize.Implementation.VisualizeAddin"
 INTERFACES_TLB = "SolidWorks.Visualize.Interfaces.tlb"
 IMAGE_FORMATS = {"jpeg": 0, "bmp": 1, "tiff": 2, "png": 3}       # ImageFormat_e
 IMAGE_SUFFIXES = {"jpeg": (".jpeg", ".jpg"), "bmp": (".bmp",), "tiff": (".tiff", ".tif"), "png": (".png",)}
+
+# The add-in fits the whole model in its own camera: it takes the orientation of the SOLIDWORKS view but not its zoom or
+# pan, and IVisualizeAddinManager / IRenderOptions have no camera, framing, projection or floor member.
+FRAMING_UNSUPPORTED = ("the Visualize add-in fits the whole model in its own camera (it follows the view orientation, "
+                       "not its zoom or pan), so zoom_box_mm cannot be applied")
+FRAMING_SUGGESTION = ("Call again without zoom_box_mm and crop the whole frame, or use solidworks_render_view for an "
+                      "exact frame.")
+PERSPECTIVE_WARNING = ("the Visualize add-in has no projection setting: perspective=false is not guaranteed to give a "
+                       "parallel projection (one render showed a long-lens perspective)")
+# WPF OleServicesContext inside SLDWORKS.exe: SystemException 0x80131501 'OleInitialize failed for -2147417850'
+# (RPC_E_CHANGED_MODE) from PresentationCore. Seen when the add-in prepared a bump-mapped appearance on the COM thread
+# that serves our cross-process Render() call; the failure is inside SOLIDWORKS, not in this process.
+_ADDIN_THREAD_MARKS = ("-2147417850", "PresentationCore")
+ADDIN_THREAD_SUGGESTION = ("Seen with bump-mapped appearances (e.g. plastic\\textured): replace them with appearances "
+                           "without bump maps and render again.")
+_JPEG_SOF = {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF}
+
+
+def renderer_error(code, message, suggestion):
+    from scripts.sw_visualize_renderer import RendererError
+
+    error = RendererError(code, message)
+    error.suggestion = suggestion
+    return error
+
+
+def is_addin_thread_error(exc) -> bool:
+    text = repr(getattr(exc, "args", exc))
+    return all(mark in text for mark in _ADDIN_THREAD_MARKS)
+
+
+def _read_at(stream, offset, size):
+    stream.seek(offset)
+    data = stream.read(size)
+    if len(data) != size:
+        raise ValueError("short read")
+    return data
+
+
+def image_size(path):
+    """(width, height) from the header of a PNG, BMP, JPEG or TIFF file; None when it cannot be read. Seeks to the
+    TIFF directory and walks the JPEG segments, so data before them (strips, large EXIF/ICC blocks) does not matter."""
+    try:
+        with open(path, "rb") as stream:
+            head = stream.read(32)
+            if head[:8] == b"\x89PNG\r\n\x1a\n" and head[12:16] == b"IHDR":
+                return struct.unpack(">II", head[16:24])
+            if head[:2] == b"BM":
+                width, height = struct.unpack("<ii", _read_at(stream, 18, 8))
+                return width, abs(height)
+            if head[:2] in (b"II", b"MM"):
+                order = "<" if head[:2] == b"II" else ">"
+                offset = struct.unpack(order + "I", head[4:8])[0]
+                count = struct.unpack(order + "H", _read_at(stream, offset, 2))[0]
+                entries = _read_at(stream, offset + 2, 12 * count)
+                found = {}
+                for index in range(count):
+                    tag, kind = struct.unpack(order + "HH", entries[12 * index:12 * index + 4])
+                    if tag in (256, 257):
+                        value = entries[12 * index + 8:12 * index + 12]
+                        found[tag] = struct.unpack(order + ("H" if kind == 3 else "I"), value[:2] if kind == 3 else value)[0]
+                return (found[256], found[257]) if len(found) == 2 else None
+            if head[:2] == b"\xff\xd8":
+                offset = 2
+                while True:
+                    marker = _read_at(stream, offset, 2)
+                    while marker[0] == 0xFF and marker[1] == 0xFF:  # fill bytes before a marker
+                        offset += 1
+                        marker = _read_at(stream, offset, 2)
+                    if marker[0] != 0xFF:
+                        return None
+                    length = struct.unpack(">H", _read_at(stream, offset + 2, 2))[0]
+                    if marker[1] in _JPEG_SOF:
+                        height, width = struct.unpack(">HH", _read_at(stream, offset + 5, 4))
+                        return width, height
+                    offset += 2 + length
+    except (OSError, ValueError, struct.error, KeyError, IndexError):
+        return None
+    return None
+
+
 TERMINATION_TIME_LIMIT, TERMINATION_QUALITY = 0, 1                 # TerminationMode_e
 
 RENDER_MATERIAL_IID = "{D3BD935B-DFB4-4EDA-B03A-DA4EB2024F3F}"     # IRenderMaterial (sldworks.tlb)
@@ -264,6 +345,8 @@ def run_visualize_render(sw, model, *, process_id, timeout_seconds=1200, queue_w
 
     if type(process_id) is not int or process_id <= 0:
         raise ValueError("Exact positive process_id required")
+    if values.get("zoom_box_mm") is not None:
+        raise renderer_error("VISUALIZE_FRAMING_UNSUPPORTED", FRAMING_UNSUPPORTED, FRAMING_SUGGESTION)
     clock = PhaseClock()
     try:
         with ExitStack() as stack:
@@ -294,7 +377,7 @@ def _render(sw, model, *, process_id, expected_document_path, output_dir, job_na
             include_alpha=False, denoiser=False, yaw_deg=20.0, pitch_deg=12.0,
             zoom_box_mm=None, perspective=True, hide_reference_types=True, timeout_seconds=1200, clock=None):
     """阻塞渲染一帧并恢复视图状态；返回含耗时与输出文件的报告。"""
-    from scripts.sw_cam_feature_sketch import _call_method as call, _double_array, _point
+    from scripts.sw_cam_feature_sketch import _call_method as call, _double_array
     from scripts.sw_cam_thread import _file_hash
     from scripts.sw_operation_guard import absolute_document_path, _path_identity
     from scripts.sw_visualize_renderer import RendererError, Watchdog
@@ -305,6 +388,8 @@ def _render(sw, model, *, process_id, expected_document_path, output_dir, job_na
     if not absolute_document_path(expected_document_path) or not Path(expected_document_path).is_file():
         raise ValueError("Exact existing saved document required")
     job_dir, box = validate_render_request(output_dir, job_name, width, height, frame_count, image_format, zoom_box_mm)
+    if box is not None:
+        raise renderer_error("VISUALIZE_FRAMING_UNSUPPORTED", FRAMING_UNSUPPORTED, FRAMING_SUGGESTION)
     rotation = view_rotation_data(yaw_deg, pitch_deg)
 
     def guard():
@@ -343,11 +428,16 @@ def _render(sw, model, *, process_id, expected_document_path, output_dir, job_na
               "zoom_box_mm": box, "before": before, "model_saved": False, "model_rebuilt": False,
               "manual_review_required": True, "addin_loaded_now": bool(addin.get("loaded_now")),
               "missing_decal_images": decals["missing"], "decal_images": decals["images"],
-              "decal_scan": decals["scan"]}
+              "decal_scan": decals["scan"], "framing": "whole model, fitted by the Visualize add-in"}
+    warnings = []
     if decals["missing"]:
-        report["warnings"] = [f"{len(decals['missing'])} decal image file(s) not found on this PC; those decals "
-                              "may be missing from the render: " + "; ".join(decals["missing"][:5])
-                              + (" ..." if len(decals["missing"]) > 5 else "")]
+        warnings.append(f"{len(decals['missing'])} decal image file(s) not found on this PC; those decals "
+                        "may be missing from the render: " + "; ".join(decals["missing"][:5])
+                        + (" ..." if len(decals["missing"]) > 5 else ""))
+    if not perspective:
+        warnings.append(PERSPECTIVE_WARNING)
+    if warnings:
+        report["warnings"] = warnings
     try:
         with clock.phase("view_setup"):
             call(model, "ClearSelection2", True)
@@ -362,16 +452,7 @@ def _render(sw, model, *, process_id, expected_document_path, output_dir, job_na
             if transform is None:
                 raise ValueError("CreateTransform returned null")
             view.Orientation3 = transform
-            if box is None:
-                call(model, "ViewZoomtofit2")
-            else:
-                orientation = view.Orientation3
-                points = [_point(utility, [v / 1000.0 for v in corner], orientation)
-                          for corner in product(*[(box[i], box[i + 3]) for i in range(3)])]
-                region = [min(p[i] for p in points) for i in range(3)] + [max(p[i] for p in points) for i in range(3)]
-                if any(region[i] >= region[i + 3] for i in (0, 1)):
-                    raise ValueError("Degenerate projected zoom region")
-                call(model, "ViewZoomTo2", *region)
+            call(model, "ViewZoomtofit2")  # the add-in frames the whole model itself
             call(model, "ClearSelection2", True)
             call(model, "GraphicsRedraw2")
         with clock.phase("document_check"):
@@ -388,7 +469,16 @@ def _render(sw, model, *, process_id, expected_document_path, output_dir, job_na
         started = time.monotonic()
         with clock.phase("render"):
             with Watchdog(process_id, timeout_seconds) as watchdog:
-                result = manager.Render()
+                try:
+                    result = manager.Render()
+                except Exception as exc:
+                    if is_addin_thread_error(exc):
+                        raise renderer_error(
+                            "VISUALIZE_ADDIN_THREAD",
+                            "the Visualize add-in failed inside SOLIDWORKS while preparing the scene (WPF "
+                            "OleInitialize, RPC_E_CHANGED_MODE on the thread that serves this call). "
+                            f"Details: {exc!r}", ADDIN_THREAD_SUGGESTION) from exc
+                    raise
         report["render_seconds"] = round(time.monotonic() - started, 2)
         report["render_returned"] = bool(result)
         if watchdog.fired:
@@ -400,6 +490,10 @@ def _render(sw, model, *, process_id, expected_document_path, output_dir, job_na
         if result is not True or len(images) != 1:
             raise RuntimeError("Visualize render did not produce exactly one nonempty image")
         report["image_path"] = str(images[0])
+        report["image_px"] = list(image_size(images[0]) or []) or None
+        if report["image_px"] and report["image_px"] != [width, height]:
+            report.setdefault("warnings", []).append(
+                f"image is {report['image_px'][0]} x {report['image_px'][1]} px, {width} x {height} was requested")
         report["status"] = "ok"
     finally:
         restore_errors = []
