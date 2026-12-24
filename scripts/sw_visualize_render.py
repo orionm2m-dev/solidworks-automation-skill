@@ -9,6 +9,9 @@ import struct
 import ntpath
 import os
 import re
+import shutil
+import sys
+import tempfile
 import time
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
@@ -26,14 +29,55 @@ FRAMING_UNSUPPORTED = ("the Visualize add-in fits the whole model in its own cam
                        "not its zoom or pan), so zoom_box_mm cannot be applied")
 FRAMING_SUGGESTION = ("Call again without zoom_box_mm and crop the whole frame, or use solidworks_render_view for an "
                       "exact frame.")
-PERSPECTIVE_WARNING = ("the Visualize add-in has no projection setting: perspective=false is not guaranteed to give a "
-                       "parallel projection (one render showed a long-lens perspective)")
+PERSPECTIVE_WARNING = ("perspective=false has no effect: the Visualize add-in renders the same perspective frame "
+                       "either way (true and false gave byte-identical images on SOLIDWORKS 2026)")
 # WPF OleServicesContext inside SLDWORKS.exe: SystemException 0x80131501 'OleInitialize failed for -2147417850'
 # (RPC_E_CHANGED_MODE) from PresentationCore. Seen when the add-in prepared a bump-mapped appearance on the COM thread
 # that serves our cross-process Render() call; the failure is inside SOLIDWORKS, not in this process.
 _ADDIN_THREAD_MARKS = ("-2147417850", "PresentationCore")
-ADDIN_THREAD_SUGGESTION = ("Seen with bump-mapped appearances (e.g. plastic\\textured): replace them with appearances "
-                           "without bump maps and render again.")
+ADDIN_THREAD_SUGGESTION = ("Call again with render_thread='main' (the default): the direct call fails on bump-mapped "
+                           "appearances (e.g. plastic\\textured) in a freshly started SOLIDWORKS.")
+MAIN_THREAD_FALLBACK = ("render_thread='main' needs an ASCII temporary folder for its macro ({folder}); rendered with "
+                        "the direct call (render_thread='rpc'), which can fail on bump-mapped appearances")
+# Render() called across processes runs on an RPC thread of SLDWORKS.exe; there the add-in cannot initialise WPF
+# (OleInitialize -> RPC_E_CHANGED_MODE) when it converts a bump-mapped appearance for the first time in that process.
+# RunMacro2 runs a SWBasic macro on the SOLIDWORKS main thread, where it works (checked on SOLIDWORKS 2026: in a fresh
+# process the direct call failed and the macro rendered the same part). Render options are still set across processes.
+MAIN_THREAD_MACRO = r'''Private Declare PtrSafe Function GetCurrentThreadId Lib "kernel32" () As Long
+
+Sub main()
+    Dim addin As Object
+    Dim manager As Object
+    Dim ok As Boolean
+    Dim stepName As String
+    Dim f As Integer
+    On Error GoTo Failed
+    stepName = "GetAddInObject"
+    Set addin = Application.SldWorks.GetAddInObject("__PROGID__")
+    stepName = "GetAddinManager"
+    Set manager = addin.GetAddinManager()
+    stepName = "Render"
+    ok = manager.Render()
+    stepName = "WriteResult"
+    f = FreeFile
+    Open "__RESULT__" For Output As #f
+    Print #f, "thread=" & GetCurrentThreadId()
+    Print #f, "ok=" & CLng(ok)
+    Close #f
+    Exit Sub
+Failed:
+    On Error Resume Next
+    Close
+    f = FreeFile
+    Open "__RESULT__" For Output As #f
+    Print #f, "thread=" & GetCurrentThreadId()
+    Print #f, "step=" & stepName
+    Print #f, "err=" & Err.Number
+    Print #f, "desc=" & Replace(Replace(Err.Description, vbCr, " "), vbLf, " ")
+    Close #f
+End Sub
+'''
+RUN_MACRO_UNLOAD_AFTER_RUN = 1                                    # swRunMacroOption_e
 _JPEG_SOF = {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF}
 
 
@@ -48,6 +92,66 @@ def renderer_error(code, message, suggestion):
 def is_addin_thread_error(exc) -> bool:
     text = repr(getattr(exc, "args", exc))
     return all(mark in text for mark in _ADDIN_THREAD_MARKS)
+
+
+def build_main_thread_macro(result_path) -> str:
+    """SWBasic source of the main-thread render macro; ASCII only, so the result path must be ASCII."""
+    text = MAIN_THREAD_MACRO.replace("__PROGID__", ADDIN_PROGID).replace("__RESULT__", str(result_path).replace('"', '""'))
+    text.encode("ascii")
+    return text.replace("\r\n", "\n").replace("\n", "\r\n")
+
+
+def parse_macro_result(text: str) -> dict:
+    fields = {}
+    for line in text.splitlines():
+        key, sep, value = line.partition("=")
+        if sep:
+            fields[key.strip()] = value.strip()
+    return fields
+
+
+def render_on_main_thread(sw):
+    """Render() of the add-in from a SWBasic macro that RunMacro2 runs on the SOLIDWORKS main thread.
+    Returns (rendered, macro thread id)."""
+    folder = Path(tempfile.mkdtemp(prefix="swviz-"))
+    try:
+        macro = folder / "VisualizeRender.swb"
+        result = folder / "result.txt"
+        try:
+            macro.write_bytes(build_main_thread_macro(result).encode("ascii"))
+        except UnicodeEncodeError:
+            raise renderer_error("VISUALIZE_MAIN_THREAD_UNAVAILABLE",
+                                 f"the temporary folder {folder} is not ASCII, a SWBasic macro cannot use it",
+                                 "Call again with render_thread='rpc' (bump-mapped appearances may fail then).")
+        import pythoncom
+        from win32com.client import VARIANT
+
+        error = VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
+        ran = sw.RunMacro2(str(macro), macro.stem + "1", "main", RUN_MACRO_UNLOAD_AFTER_RUN, error)
+        data = result.read_bytes() if result.is_file() else b""
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+    fields = parse_macro_result(data.decode("mbcs" if sys.platform == "win32" else "utf-8", errors="replace"))
+    if not ran or not fields:
+        raise renderer_error("VISUALIZE_MACRO_FAILED",
+                             f"RunMacro2 did not run the render macro (returned {ran!r}, swRunMacroError "
+                             f"{getattr(error, 'value', None)}, result {'written' if fields else 'missing'})",
+                             "Check that SOLIDWORKS shows no dialog, then call again; render_thread='rpc' is the "
+                             "former direct call.")
+    if "err" in fields:
+        raise renderer_error("VISUALIZE_MACRO_FAILED",
+                             f"the render macro failed at {fields.get('step')}: {fields.get('err')} {fields.get('desc', '')}",
+                             "Check that the Visualize add-in is loaded and SOLIDWORKS shows no dialog.")
+    thread = int(fields["thread"]) if fields.get("thread", "").lstrip("-").isdigit() else None
+    return fields.get("ok", "0") not in ("0", ""), thread
+
+
+def main_window_thread(sw, call):
+    try:
+        hwnd = int(call(call(sw, "Frame"), "GetHWnd"))
+        return int(ctypes.windll.user32.GetWindowThreadProcessId(hwnd, None)) or None
+    except Exception:  # noqa: BLE001 - only evidence for the report
+        return None
 
 
 def _read_at(stream, offset, size):
@@ -347,6 +451,10 @@ def run_visualize_render(sw, model, *, process_id, timeout_seconds=1200, queue_w
         raise ValueError("Exact positive process_id required")
     if values.get("zoom_box_mm") is not None:
         raise renderer_error("VISUALIZE_FRAMING_UNSUPPORTED", FRAMING_UNSUPPORTED, FRAMING_SUGGESTION)
+    fallback = None
+    if values.get("render_thread", "main") == "main" and not str(tempfile.gettempdir()).isascii():
+        fallback = MAIN_THREAD_FALLBACK.format(folder=tempfile.gettempdir())
+        values = {**values, "render_thread": "rpc"}
     clock = PhaseClock()
     try:
         with ExitStack() as stack:
@@ -369,13 +477,16 @@ def run_visualize_render(sw, model, *, process_id, timeout_seconds=1200, queue_w
             pass
         raise
     report["timings_seconds"] = clock.report()
+    if fallback:
+        report.setdefault("warnings", []).append(fallback)
     return report
 
 
 def _render(sw, model, *, process_id, expected_document_path, output_dir, job_name,
             width=1200, height=1200, frame_count=200, image_format="png",
             include_alpha=False, denoiser=False, yaw_deg=20.0, pitch_deg=12.0,
-            zoom_box_mm=None, perspective=True, hide_reference_types=True, timeout_seconds=1200, clock=None):
+            zoom_box_mm=None, perspective=True, hide_reference_types=True, timeout_seconds=1200, clock=None,
+            render_thread="main"):
     """阻塞渲染一帧并恢复视图状态；返回含耗时与输出文件的报告。"""
     from scripts.sw_cam_feature_sketch import _call_method as call, _double_array
     from scripts.sw_cam_thread import _file_hash
@@ -468,10 +579,22 @@ def _render(sw, model, *, process_id, expected_document_path, output_dir, job_na
             options.FrameCount = frame_count
         started = time.monotonic()
         with clock.phase("render"):
+            if render_thread not in ("main", "rpc"):
+                raise ValueError("render_thread must be 'main' or 'rpc'")
+            report["render_thread"] = render_thread
             with Watchdog(process_id, timeout_seconds) as watchdog:
                 try:
-                    result = manager.Render()
+                    if render_thread == "main":
+                        result, report["render_thread_id"] = render_on_main_thread(sw)
+                        report["main_window_thread_id"] = main_window_thread(sw, call)
+                    else:
+                        result = manager.Render()
                 except Exception as exc:
+                    if watchdog.fired:
+                        raise RendererError(
+                            "VISUALIZE_TIMEOUT",
+                            f"render did not finish in {timeout_seconds} s; Offline Renderer {watchdog.closed} was "
+                            f"closed ({type(exc).__name__}: {exc})") from exc
                     if is_addin_thread_error(exc):
                         raise renderer_error(
                             "VISUALIZE_ADDIN_THREAD",
