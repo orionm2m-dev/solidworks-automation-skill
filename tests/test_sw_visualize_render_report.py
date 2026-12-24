@@ -303,7 +303,20 @@ def _render_setup(tmp_path, monkeypatch, decals, manager):
     document.write_bytes(b"part")
     model = ActiveDoc(str(document), decals=decals)
     sw = SimpleNamespace(ActiveDoc=model, GetProcessID=lambda: 100, IsSame=lambda a, b: 1 if a is b else 0,
-                         GetMathUtility=lambda: SimpleNamespace(CreateTransform=lambda data: "turned"))
+                         GetMathUtility=lambda: SimpleNamespace(CreateTransform=lambda data: "turned"),
+                         macro_runs=[])
+
+    def run_macro(path, module, procedure, option, error):
+        """RunMacro2 stand-in: the macro calls the add-in on the main thread and writes its result file."""
+        import re
+        text = Path(path).read_text(encoding="ascii")
+        sw.macro_runs.append((Path(path).name, module, procedure, option))
+        target = re.search(r'Open "(.+?)" For Output', text).group(1).replace('""', '"')
+        ok = manager.Render()
+        Path(target).write_text(f"thread=4242\r\nok={-1 if ok else 0}\r\n", encoding="ascii")
+        return True
+
+    sw.RunMacro2 = run_macro
 
     def addin_manager(sw_, call_, state=None):
         state["loaded_now"] = True
@@ -433,7 +446,7 @@ def test_addin_thread_failure_has_its_own_code_and_restores_everything(tmp_path,
     manager = ThreadFailingManager()
     sw, model, args = _render_setup(tmp_path, monkeypatch, [], manager)
     with pytest.raises(r.RendererError) as e:
-        v.run_visualize_render(sw, model, **args)
+        v.run_visualize_render(sw, model, render_thread="rpc", **args)
     assert e.value.code == "VISUALIZE_ADDIN_THREAD" and "PresentationCore" in str(e.value)
     assert "bump" in e.value.suggestion
     assert manager.RenderOptions.JobName == "previous" and model.ActiveView.Orientation3 == "front"
@@ -476,3 +489,118 @@ def test_image_size_walks_large_jpeg_segments_and_fill_bytes(tmp_path):
     path = tmp_path / "big.jpg"
     path.write_bytes(b"\xff\xd8" + app1 + app2 + sof)
     assert v.image_size(path) == (4000, 2400)
+
+
+
+# ------------------------------------------------------------------ render on the SOLIDWORKS main thread
+
+def test_main_thread_macro_is_ascii_crlf_with_every_placeholder_filled():
+    text = v.build_main_thread_macro(r"C:\Temp\swviz-1\result.txt")
+    assert "__" not in text and v.ADDIN_PROGID in text and 'Open "C:\\Temp\\swviz-1\\result.txt"' in text
+    assert "\r\n" in text and "\n" not in text.replace("\r\n", "")
+    text.encode("ascii")
+    with pytest.raises(UnicodeEncodeError):
+        v.build_main_thread_macro("C:\\Users\\Денис\\result.txt")
+
+
+def test_macro_result_is_parsed():
+    assert v.parse_macro_result("thread=21196\r\nok=-1\r\n") == {"thread": "21196", "ok": "-1"}
+    assert v.parse_macro_result("thread=1\nstep=Render\nerr=91\ndesc=a=b")["desc"] == "a=b"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="CreateTransform input is a Windows VARIANT")
+def test_default_render_runs_through_the_main_thread_macro(tmp_path, monkeypatch):
+    manager = Manager()
+    sw, model, args = _render_setup(tmp_path, monkeypatch, [], manager)
+    report = v.run_visualize_render(sw, model, **args)
+    assert report["status"] == "ok" and report["render_thread"] == "main" and report["render_thread_id"] == 4242
+    assert sw.macro_runs == [("VisualizeRender.swb", "VisualizeRender1", "main", v.RUN_MACRO_UNLOAD_AFTER_RUN)]
+    assert manager.RenderOptions.JobName == "previous"  # options were set for the render and restored
+    assert not list(Path(v.tempfile.gettempdir()).glob("swviz-*/VisualizeRender.swb"))
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="CreateTransform input is a Windows VARIANT")
+def test_macro_error_is_reported_and_everything_restored(tmp_path, monkeypatch):
+    manager = Manager()
+    sw, model, args = _render_setup(tmp_path, monkeypatch, [], manager)
+
+    def failing_macro(path, module, procedure, option, error):
+        import re
+        target = re.search(r'Open "(.+?)" For Output', Path(path).read_text(encoding="ascii")).group(1)
+        Path(target).write_text("thread=1\r\nstep=GetAddinManager\r\nerr=438\r\ndesc=no method\r\n", encoding="ascii")
+        return True
+
+    sw.RunMacro2 = failing_macro
+    with pytest.raises(r.RendererError) as e:
+        v.run_visualize_render(sw, model, **args)
+    assert e.value.code == "VISUALIZE_MACRO_FAILED" and "GetAddinManager" in str(e.value) and "438" in str(e.value)
+    assert manager.RenderOptions.JobName == "previous" and model.ActiveView.Orientation3 == "front"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="CreateTransform input is a Windows VARIANT")
+def test_macro_that_did_not_run_is_reported(tmp_path, monkeypatch):
+    sw, model, args = _render_setup(tmp_path, monkeypatch, [], Manager())
+    sw.RunMacro2 = lambda path, module, procedure, option, error: False
+    with pytest.raises(r.RendererError) as e:
+        v.run_visualize_render(sw, model, **args)
+    assert e.value.code == "VISUALIZE_MACRO_FAILED" and "result missing" in str(e.value)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="CreateTransform input is a Windows VARIANT")
+def test_rpc_render_calls_the_add_in_directly(tmp_path, monkeypatch):
+    sw, model, args = _render_setup(tmp_path, monkeypatch, [], Manager())
+    report = v.run_visualize_render(sw, model, render_thread="rpc", **args)
+    assert report["status"] == "ok" and report["render_thread"] == "rpc" and sw.macro_runs == []
+
+
+def test_non_ascii_temp_folder_falls_back_to_the_direct_call_with_a_warning(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(r, "RenderLock", SlowLock)
+    monkeypatch.setattr(r, "prepare", lambda pid: [])
+    monkeypatch.setattr(r, "close_own", lambda pid: [])
+    monkeypatch.setattr(v.tempfile, "gettempdir", lambda: "C:\\Users\\Денис\\AppData\\Local\\Temp")
+
+    def fake_render(sw, model, *, clock, render_thread="main", **kw):
+        seen["render_thread"] = render_thread
+        return {"status": "ok"}
+
+    monkeypatch.setattr(v, "_render", fake_render)
+    report = v.run_visualize_render(object(), object(), process_id=100, expected_document_path="C:\\x.SLDPRT",
+                                    output_dir="C:\\o", job_name="j")
+    assert seen["render_thread"] == "rpc"
+    assert "ASCII temporary folder" in report["warnings"][0]
+
+
+class FiredWatchdog:
+    def __init__(self, process_id, timeout_seconds):
+        self.fired, self.closed = True, [4711]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="CreateTransform input is a Windows VARIANT")
+def test_timeout_is_reported_as_timeout_even_when_the_macro_reports_an_error(tmp_path, monkeypatch):
+    sw, model, args = _render_setup(tmp_path, monkeypatch, [], Manager())
+    monkeypatch.setattr(r, "Watchdog", FiredWatchdog)
+
+    def interrupted_macro(path, module, procedure, option, error):
+        import re
+        target = re.search(r'Open "(.+?)" For Output', Path(path).read_text(encoding="ascii")).group(1)
+        Path(target).write_text("thread=1\r\nstep=Render\r\nerr=-2146233088\r\ndesc=renderer gone\r\n", encoding="ascii")
+        return True
+
+    sw.RunMacro2 = interrupted_macro
+    with pytest.raises(r.RendererError) as e:
+        v.run_visualize_render(sw, model, **args)
+    assert e.value.code == "VISUALIZE_TIMEOUT" and "4711" in str(e.value)
+
+
+def test_macro_failure_handler_is_guarded_and_names_the_write_step():
+    text = v.build_main_thread_macro(r"C:\Temp\r.txt")
+    handler = text.split("Failed:")[1]
+    assert handler.lstrip().startswith("On Error Resume Next") and "Close\r\n" in handler
+    assert 'stepName = "WriteResult"' in text

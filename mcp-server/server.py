@@ -18877,10 +18877,12 @@ class SolidWorksVisualizeRenderInput(ActiveDocumentInput):
     pitch_deg: float = Field(default=12.0, ge=-180, le=180, allow_inf_nan=False, description="Camera elevation above the front view, degrees.")
     zoom_box_mm: Optional[list[float]] = Field(default=None, min_length=6, max_length=6,
         description="Not supported: the Visualize add-in fits the whole model in its own camera, so a box returns VISUALIZE_FRAMING_UNSUPPORTED. For an exact frame use solidworks_render_view, or render the whole frame and crop.")
-    perspective: bool = Field(default=True, description="The add-in has no projection setting: False is not guaranteed to give a parallel projection.")
+    perspective: bool = Field(default=True, description="No effect on the frame: the add-in renders the same perspective image for true and false (checked on SOLIDWORKS 2026).")
     hide_reference_types: bool = True
     timeout_seconds: int = Field(default=1200, ge=60, le=7200, strict=True,
         description="Stop waiting after this time: the own Offline Renderer is closed and the call returns VISUALIZE_TIMEOUT.")
+    render_thread: Literal["main", "rpc"] = Field(default="main",
+        description="main: the add-in renders on the SOLIDWORKS main thread through a short macro, which bump-mapped appearances need; rpc: the former direct call, which fails on them in a freshly started SOLIDWORKS (VISUALIZE_ADDIN_THREAD).")
     queue_wait_seconds: int = Field(default=600, ge=0, le=7200, strict=True,
         description="Only one render runs on a PC: wait this long for another render to finish (VISUALIZE_RENDERER_BUSY after).")
     response_format: ResponseFormat = ResponseFormat.JSON
@@ -18890,7 +18892,7 @@ class SolidWorksVisualizeRenderInput(ActiveDocumentInput):
     annotations={"readOnlyHint": False, "destructiveHint": False,
                  "idempotentHint": False, "openWorldHint": False})
 def solidworks_visualize_render(params: SolidWorksVisualizeRenderInput) -> str:
-    """Render one photorealistic frame of the active saved part/assembly through the official SOLIDWORKS Visualize Add-in API (2025+): blocks until done, uses the document's appearances and scene, sets yaw/pitch/perspective for the frame and restores the view; the add-in always fits the whole model, so there is no zoom box (use solidworks_render_view for an exact frame); does not rebuild or save. Requires the SOLIDWORKS Visualize add-in to be loaded. One render at a time per PC; a leftover or orphan Offline Renderer is closed first (it would block every later render), another client's live renderer is reported as VISUALIZE_RENDERER_BUSY, and timeout_seconds bounds the render. timings_seconds shows where the call spent its time (queues, add-in load, view setup, render, restore); missing_decal_images lists decal image files of the document or its loaded components that are not on this PC (the render still runs). VISUALIZE_ADDIN_THREAD: the add-in failed inside SOLIDWORKS while preparing the scene (seen with bump-mapped appearances). image_px is read from the written file when its format allows."""
+    """Render one photorealistic frame of the active saved part/assembly through the official SOLIDWORKS Visualize Add-in API (2025+): blocks until done, uses the document's appearances and scene, sets yaw/pitch for the frame (perspective has no effect on it) and restores the view; the add-in always fits the whole model, so there is no zoom box (use solidworks_render_view for an exact frame); does not rebuild or save. Requires the SOLIDWORKS Visualize add-in to be loaded. One render at a time per PC; a leftover or orphan Offline Renderer is closed first (it would block every later render), another client's live renderer is reported as VISUALIZE_RENDERER_BUSY, and timeout_seconds bounds the render. timings_seconds shows where the call spent its time (queues, add-in load, view setup, render, restore); missing_decal_images lists decal image files of the document or its loaded components that are not on this PC (the render still runs). The render runs on the SOLIDWORKS main thread (render_thread='main', default); VISUALIZE_ADDIN_THREAD comes only from render_thread='rpc'. image_px is read from the written file when its format allows."""
     entered = time.monotonic()
     if params.zoom_box_mm is not None:  # refused at once: nothing to wait for or lock
         from scripts.sw_visualize_render import FRAMING_SUGGESTION, FRAMING_UNSUPPORTED, renderer_error
