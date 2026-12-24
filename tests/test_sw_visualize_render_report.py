@@ -376,21 +376,6 @@ def test_render_error_after_setup_keeps_phase_timings(tmp_path, monkeypatch):
 
 # ------------------------------------------------------------------ framing, projection, add-in thread, image size
 
-def test_zoom_box_is_refused_before_waiting_for_the_render_lock(monkeypatch):
-    """The add-in fits the whole model in its own camera: a box would be silently ignored, so it is refused."""
-    def must_not_run(*args, **kwargs):
-        raise AssertionError("nothing may run for an unsupported zoom box")
-
-    monkeypatch.setattr(r, "RenderLock", must_not_run)
-    monkeypatch.setattr(r, "prepare", must_not_run)
-    monkeypatch.setattr(v, "_render", must_not_run)
-    with pytest.raises(r.RendererError) as e:
-        v.run_visualize_render(object(), object(), process_id=100, expected_document_path="C:\\x.SLDPRT",
-                               output_dir="C:\\o", job_name="j", zoom_box_mm=[0, 0, 0, 1, 1, 1])
-    assert e.value.code == "VISUALIZE_FRAMING_UNSUPPORTED"
-    assert "solidworks_render_view" in e.value.suggestion
-
-
 def test_addin_thread_error_is_recognised_in_any_ui_language():
     russian = Exception(-2146233087, None, ('Сбой выполнения OleInitialize для "-2147417850".', "PresentationCore",
                                             None, 0, None))
@@ -604,3 +589,183 @@ def test_macro_failure_handler_is_guarded_and_names_the_write_step():
     handler = text.split("Failed:")[1]
     assert handler.lstrip().startswith("On Error Resume Next") and "Close\r\n" in handler
     assert 'stepName = "WriteResult"' in text
+
+
+# ------------------------------------------------------------------ zoom box: temporary camera and crop
+
+FOV, ASPECT = 0.4710899614417266, 11 / 8.5  # read from a camera inserted in SOLIDWORKS 2026
+
+
+@pytest.mark.parametrize("width,height", [(400, 400), (2400, 4000), (4000, 1000)])
+@pytest.mark.parametrize("yaw,pitch", [(0, 0), (30, 20), (-120, -60)])
+def test_camera_frame_puts_every_box_corner_inside_the_crop(width, height, yaw, pitch):
+    import math
+    box = [-10, 0, 5, 60, 20, 45]
+    rotation = v.view_rotation_data(yaw, pitch)
+    f = v.camera_frame(box, rotation, width, height, FOV, ASPECT)
+    rw, rh = f["render_px"]
+    assert rw >= width and rh >= height and abs(rw / rh - ASPECT) < 0.01
+    pixels_per_tan = (rw / ASPECT / 2) / math.tan(FOV / 2)
+    axes = [[rotation[j], rotation[3 + j], rotation[6 + j]] for j in range(3)]
+    reach = 0.0
+    for x in (box[0], box[3]):
+        for y in (box[1], box[4]):
+            for z in (box[2], box[5]):
+                d = [c / 1000 - p for c, p in zip((x, y, z), f["position"])]
+                sx, sy, sz = (sum(a * b for a, b in zip(axis, d)) for axis in axes)
+                assert sz < 0  # in front of the camera
+                px, py = pixels_per_tan * sx / -sz, pixels_per_tan * sy / -sz
+                assert abs(px) <= width / 2 + 1e-6 and abs(py) <= height / 2 + 1e-6
+                reach = max(reach, abs(px) / (width / 2), abs(py) / (height / 2))
+    assert reach == pytest.approx(1.0)  # and the box is as large as it can be
+
+
+def test_crop_centre_keeps_the_middle_and_the_format(tmp_path):
+    Image = pytest.importorskip("PIL.Image")
+    path = tmp_path / "a.png"
+    image = Image.new("RGB", (518, 400), "white")
+    image.putpixel((259, 200), (255, 0, 0))
+    image.save(path)
+    v.crop_centre(path, 240, 400)
+    with Image.open(path) as out:
+        assert out.size == (240, 400) and out.format == "PNG" and out.getpixel((120, 200)) == (255, 0, 0)
+    assert [p.name for p in tmp_path.iterdir()] == ["a.png"]
+    with pytest.raises(RuntimeError):
+        v.crop_centre(path, 300, 400)
+
+
+class CameraFeature:
+    def __init__(self, name, doc, kind="CameraFeature", children=()):
+        self.Name, self.doc, self.kind, self.children = name, doc, kind, list(children)
+
+    def GetTypeName2(self):
+        return self.kind
+
+    def GetFirstSubFeature(self):
+        return self.children[0] if self.children else None
+
+    def GetNextSubFeature(self):
+        row = self.doc.folder.children
+        i = row.index(self) + 1
+        return row[i] if i < len(row) else None
+
+    def GetNextFeature(self):
+        return None
+
+    def Select2(self, append, mark):
+        self.doc.selected = self
+        return True
+
+
+class CameraDoc:
+    """Document with one user camera; InsertCamera adds a second one."""
+
+    def __init__(self, deletes=True):
+        self.folder = CameraFeature("Lights", self, "EnvFolder")
+        self.folder.children.append(CameraFeature("Camera1", self))
+        self.selected, self.deletes, self.Extension = None, deletes, self
+        self.ActiveView = SimpleNamespace(Camera=None, SetCameraByName=self._leave)
+
+    def _leave(self, name):
+        self.ActiveView.Camera = None
+        return True
+
+    def FirstFeature(self):
+        return self.folder
+
+    def ClearSelection2(self, value):
+        return None
+
+    def InsertCamera(self):
+        self.folder.children.append(CameraFeature("Camera2", self))
+        place = {}
+        camera = SimpleNamespace(FieldOfViewAngle=FOV, AspectRatio=ASPECT, TargetPointPosition=None,
+                                 SetPositionCartesian=lambda *xyz: place.update(xyz=xyz),
+                                 GetPosition=lambda: SimpleNamespace(ArrayData=place["xyz"]))
+        return camera
+
+    def DeleteSelection2(self, options):
+        if self.deletes:
+            self.folder.children.remove(self.selected)
+        return self.deletes
+
+
+def _camera(doc):
+    sw = SimpleNamespace(GetMathUtility=lambda: SimpleNamespace(CreatePoint=lambda xyz: SimpleNamespace(ArrayData=xyz)))
+    return v.TemporaryCamera(sw, doc, call, tuple)
+
+
+def test_temporary_camera_is_aimed_and_only_it_is_deleted():
+    doc = CameraDoc()
+    camera = _camera(doc)
+    fov, aspect = camera.insert()
+    camera.aim(v.camera_frame([0, 0, 0, 10, 10, 10], v.view_rotation_data(0, 0), 400, 400, fov, aspect))
+    assert doc.ActiveView.Camera is camera.camera
+    camera.remove()
+    assert doc.ActiveView.Camera is None and [c.Name for c in doc.folder.children] == ["Camera1"]
+
+
+def test_camera_that_cannot_be_deleted_is_named():
+    camera = _camera(CameraDoc(deletes=False))
+    camera.insert()
+    with pytest.raises(RuntimeError, match="Camera2"):
+        camera.remove()
+
+
+def test_zoom_box_refuses_a_vertical_camera(tmp_path):
+    document = tmp_path / "p.SLDPRT"
+    document.write_bytes(b"x")
+    if sys.platform == "win32":
+        with pytest.raises(ValueError, match="pitch_deg"):
+            v._render(object(), object(), process_id=1, expected_document_path=str(document), output_dir=str(tmp_path),
+                      job_name="j", pitch_deg=90.0, zoom_box_mm=[0, 0, 0, 1, 1, 1])
+
+
+def test_restore_camera_reactivates_the_users_camera_or_says_so():
+    view, mine = SimpleNamespace(Camera=None), object()
+    v.restore_camera(view, mine)
+    assert view.Camera is mine
+    v.restore_camera(view, None)
+    assert view.Camera is mine
+
+    class Refuses:
+        Camera = property(lambda self: None, lambda self, value: None)
+
+    with pytest.raises(RuntimeError):
+        v.restore_camera(Refuses(), mine)
+
+
+def test_camera_inside_the_model_is_detected():
+    part = SimpleNamespace(GetPartBox=lambda exact: [-.05, -.05, -.05, .05, .05, .05])
+    assembly = SimpleNamespace(GetBox=lambda options: [-.05, -.05, -.05, .05, .05, .05])
+    for model in (part, assembly):
+        assert v.camera_inside_model(model, call, [0, 0, .026]) and not v.camera_inside_model(model, call, [0, 0, .2])
+    assert v.camera_inside_model(SimpleNamespace(), call, [0, 0, 0]) is False
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="CreateTransform input is a Windows VARIANT")
+def test_failed_render_still_reports_what_could_not_be_restored(tmp_path, monkeypatch):
+    sw, model, args = _render_setup(tmp_path, monkeypatch, [], Manager(image=False))
+    order = []
+
+    class Broken:
+        def __init__(self, *a):
+            pass
+
+        def insert(self):
+            return FOV, ASPECT
+
+        def aim(self, frame):
+            order.append("aim")
+
+        def remove(self):
+            raise RuntimeError("the temporary camera 'Camera2' could not be deleted; delete it by hand")
+
+    monkeypatch.setattr(v, "TemporaryCamera", Broken)
+    mine = object()
+    model.ActiveView.Camera = mine
+    model.ActiveView.SetCameraByName = lambda name: setattr(model.ActiveView, "Camera", None) or order.append("leave")
+    with pytest.raises(RuntimeError) as e:
+        v.run_visualize_render(sw, model, zoom_box_mm=[0, 0, 0, 10, 10, 10], **args)
+    assert "Camera2" in e.value.cleanup_report["restore_errors"][0]
+    assert order == ["leave", "aim"] and model.ActiveView.Camera is mine

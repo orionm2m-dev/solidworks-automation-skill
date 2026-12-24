@@ -23,12 +23,15 @@ INTERFACES_TLB = "SolidWorks.Visualize.Interfaces.tlb"
 IMAGE_FORMATS = {"jpeg": 0, "bmp": 1, "tiff": 2, "png": 3}       # ImageFormat_e
 IMAGE_SUFFIXES = {"jpeg": (".jpeg", ".jpg"), "bmp": (".bmp",), "tiff": (".tiff", ".tif"), "png": (".png",)}
 
-# The add-in fits the whole model in its own camera: it takes the orientation of the SOLIDWORKS view but not its zoom or
-# pan, and IVisualizeAddinManager / IRenderOptions have no camera, framing, projection or floor member.
-FRAMING_UNSUPPORTED = ("the Visualize add-in fits the whole model in its own camera (it follows the view orientation, "
-                       "not its zoom or pan), so zoom_box_mm cannot be applied")
-FRAMING_SUGGESTION = ("Call again without zoom_box_mm and crop the whole frame, or use solidworks_render_view for an "
-                      "exact frame.")
+# Without an active camera the add-in fits the whole model: it takes the orientation of the SOLIDWORKS view, not its zoom
+# or pan. With an active SOLIDWORKS camera it renders through that camera. On SOLIDWORKS 2026 only the camera's position
+# and target can be set; aspect ratio (11:8.5), perspective and field of view (chosen by SOLIDWORKS from the view, 12-27
+# deg high in tests, so it is read from the camera) ignore writes. A zoom box is therefore framed by the camera distance, rendered in the camera's aspect and cropped to the requested pixels.
+MAX_RENDER_PX = 8000
+CAMERA_INSIDE_WARNING = ("the camera needed for this zoom box lies inside the model's bounding box: parts of the model may "
+                         "be behind the camera or block the view; use a larger box or another direction")
+CAMERA_WARNING = ("a temporary camera was added for zoom_box_mm and deleted; the document was not saved but SOLIDWORKS "
+                  "now marks it as modified")
 PERSPECTIVE_WARNING = ("perspective=false has no effect: the Visualize add-in renders the same perspective frame "
                        "either way (true and false gave byte-identical images on SOLIDWORKS 2026)")
 # WPF OleServicesContext inside SLDWORKS.exe: SystemException 0x80131501 'OleInitialize failed for -2147417850'
@@ -152,6 +155,129 @@ def main_window_thread(sw, call):
         return int(ctypes.windll.user32.GetWindowThreadProcessId(hwnd, None)) or None
     except Exception:  # noqa: BLE001 - only evidence for the report
         return None
+
+
+def camera_frame(box_mm, rotation, width, height, fov_rad, aspect):
+    """Camera (metres) and render size for a model box seen in the view orientation ``rotation`` (view_rotation_data).
+
+    The camera looks at the box centre from the distance at which all eight corners fall inside the width x height
+    crop taken from the middle of a frame with the camera's own aspect and vertical field of view."""
+    if not (math.isfinite(fov_rad) and 0.01 < fov_rad < 3.0 and math.isfinite(aspect) and 0.1 < aspect < 10):
+        raise ValueError(f"Unusable camera field of view {fov_rad} or aspect {aspect}")
+    render_width = max(width, math.ceil(height * aspect))
+    render_height = max(height, math.ceil(render_width / aspect))
+    tan_y = math.tan(fov_rad / 2) * height * aspect / render_width
+    tan_x = tan_y * width / height
+    axes = [[rotation[j], rotation[3 + j], rotation[6 + j]] for j in range(3)]  # view x, y, z (towards the viewer)
+    centre = [(box_mm[i] + box_mm[i + 3]) / 2000.0 for i in range(3)]
+    half = [(box_mm[i + 3] - box_mm[i]) / 2000.0 for i in range(3)]
+    distance = 0.0
+    for signs in ((x, y, z) for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)):
+        corner = [sum(axis[i] * signs[i] * half[i] for i in range(3)) for axis in axes]
+        distance = max(distance, corner[2] + max(abs(corner[0]) / tan_x, abs(corner[1]) / tan_y))
+    return {"target": centre, "position": [centre[i] + axes[2][i] * distance for i in range(3)],
+            "distance": distance, "render_px": [render_width, render_height]}
+
+
+def _camera_features(model, call):
+    """Camera features by name: top level and one level inside folders."""
+    found, feature, seen = {}, call(model, "FirstFeature"), 0
+    while feature is not None and seen < 20000:
+        seen += 1
+        kind = str(call(feature, "GetTypeName2"))
+        if kind == "CameraFeature":
+            found[str(feature.Name)] = feature
+        elif "Folder" in kind:
+            child = call(feature, "GetFirstSubFeature")
+            while child is not None and seen < 20000:
+                seen += 1
+                if str(call(child, "GetTypeName2")) == "CameraFeature":
+                    found[str(child.Name)] = child
+                child = call(child, "GetNextSubFeature")
+        feature = call(feature, "GetNextFeature")
+    return found
+
+
+class TemporaryCamera:
+    """SOLIDWORKS camera for one render: insert, aim, activate; remove() leaves it and deletes its feature."""
+
+    def __init__(self, sw, model, call, double_array):
+        self.sw, self.model, self.call, self.double_array = sw, model, call, double_array
+        self.before = set(_camera_features(model, call))
+        self.camera = None
+
+    def insert(self):
+        self.camera = self.call(self.model.Extension, "InsertCamera")
+        if self.camera is None:
+            raise renderer_error("VISUALIZE_CAMERA_FAILED", "InsertCamera returned nothing",
+                                 "Call again without zoom_box_mm and crop the whole frame.")
+        return float(self.camera.FieldOfViewAngle), float(self.camera.AspectRatio)
+
+    def aim(self, frame):
+        camera, call = self.camera, self.call
+        point = call(call(self.sw, "GetMathUtility"), "CreatePoint", self.double_array(frame["target"]))
+        camera.Type = 1          # swCameraType_AimedAtTarget
+        camera.PositionType = 1  # swCameraPosition_Cartesian
+        camera.TargetPointPosition = point
+        call(camera, "SetPositionCartesian", *frame["position"])
+        view = self.model.ActiveView
+        view.Camera = camera
+        tolerance = 1e-6 + 1e-4 * frame["distance"]
+        placed = list(call(camera, "GetPosition").ArrayData)[:3] + list(camera.TargetPointPosition.ArrayData)[:3]
+        if view.Camera is None or any(abs(x - y) > tolerance
+                                      for x, y in zip(placed, frame["position"] + frame["target"])):
+            raise renderer_error("VISUALIZE_CAMERA_FAILED", f"SOLIDWORKS did not take the camera position: {placed}",
+                                 "Call again without zoom_box_mm and crop the whole frame.")
+
+    def remove(self):
+        self.call(self.model.ActiveView, "SetCameraByName", "")
+        for name, feature in _camera_features(self.model, self.call).items():
+            if name not in self.before:
+                self.call(self.model, "ClearSelection2", True)
+                if not self.call(feature, "Select2", False, 0) or not self.call(self.model.Extension, "DeleteSelection2", 0):
+                    raise RuntimeError(f"the temporary camera {name!r} could not be deleted; delete it by hand")
+        left = set(_camera_features(self.model, self.call)) - self.before
+        if left:
+            raise RuntimeError(f"temporary camera left in the document: {sorted(left)}")
+
+
+def restore_camera(view, camera):
+    if camera is None:
+        return
+    view.Camera = camera
+    if view.Camera is None:
+        raise RuntimeError("the camera that was active in the view could not be activated again")
+
+
+def camera_inside_model(model, call, position) -> bool:
+    """Whether the camera lies inside the model's (approximate) bounding box; False when the box cannot be read."""
+    for name, argument in (("GetPartBox", True), ("GetBox", 0)):
+        try:
+            box = [float(x) for x in call(model, name, argument)]
+        except Exception:  # noqa: BLE001 - parts have GetPartBox, assemblies GetBox
+            continue
+        if len(box) == 6:
+            return all(box[i] < position[i] < box[i + 3] for i in range(3))
+    return False
+
+
+def crop_centre(path, width, height):
+    """Crop the image file in place to its middle width x height pixels."""
+    from PIL import Image
+
+    path = Path(path)
+    with Image.open(path) as image:
+        image.load()
+        if image.width < width or image.height < height:
+            raise RuntimeError(f"camera render is {image.width} x {image.height} px, too small for {width} x {height}")
+        left, top = (image.width - width) // 2, (image.height - height) // 2
+        kind, cropped = image.format, image.crop((left, top, left + width, top + height))
+    part = path.with_name(path.name + ".part")
+    try:
+        cropped.save(part, format=kind, **({"quality": 95, "subsampling": 0} if kind == "JPEG" else {}))
+        os.replace(part, path)
+    finally:
+        part.unlink(missing_ok=True)
 
 
 def _read_at(stream, offset, size):
@@ -449,8 +575,6 @@ def run_visualize_render(sw, model, *, process_id, timeout_seconds=1200, queue_w
 
     if type(process_id) is not int or process_id <= 0:
         raise ValueError("Exact positive process_id required")
-    if values.get("zoom_box_mm") is not None:
-        raise renderer_error("VISUALIZE_FRAMING_UNSUPPORTED", FRAMING_UNSUPPORTED, FRAMING_SUGGESTION)
     fallback = None
     if values.get("render_thread", "main") == "main" and not str(tempfile.gettempdir()).isascii():
         fallback = MAIN_THREAD_FALLBACK.format(folder=tempfile.gettempdir())
@@ -499,8 +623,14 @@ def _render(sw, model, *, process_id, expected_document_path, output_dir, job_na
     if not absolute_document_path(expected_document_path) or not Path(expected_document_path).is_file():
         raise ValueError("Exact existing saved document required")
     job_dir, box = validate_render_request(output_dir, job_name, width, height, frame_count, image_format, zoom_box_mm)
+    if box is not None and abs(pitch_deg) > 89:
+        raise ValueError("zoom_box_mm needs pitch_deg within -89..89: the camera has no up direction beyond that")
     if box is not None:
-        raise renderer_error("VISUALIZE_FRAMING_UNSUPPORTED", FRAMING_UNSUPPORTED, FRAMING_SUGGESTION)
+        try:
+            import PIL.Image  # noqa: F401 - needed to crop; checked before the document is touched
+        except ImportError as exc:
+            raise renderer_error("VISUALIZE_CAMERA_FAILED", "zoom_box_mm needs the Pillow package to crop the image",
+                                 "Install Pillow, or call again without zoom_box_mm.") from exc
     rotation = view_rotation_data(yaw_deg, pitch_deg)
 
     def guard():
@@ -532,7 +662,8 @@ def _render(sw, model, *, process_id, expected_document_path, output_dir, job_na
             raise ValueError("Active model view required")
         saved = {"hide_all": bool(call(extension, "GetUserPreferenceToggle", TOGGLE_HIDE_ALL_TYPES, 0)),
                  "perspective": bool(call(view, "HasPerspective")), "orientation": view.Orientation3,
-                 "scale": float(view.Scale2), "translation": view.Translation3}
+                 "scale": float(view.Scale2), "translation": view.Translation3,
+                 "camera": getattr(view, "Camera", None)}
     report = {"status": "error", "job_folder": str(job_dir), "width": width, "height": height,
               "frame_count": frame_count, "image_format": image_format, "include_alpha": bool(include_alpha),
               "denoiser": bool(denoiser), "yaw_deg": float(yaw_deg), "pitch_deg": float(pitch_deg),
@@ -549,9 +680,12 @@ def _render(sw, model, *, process_id, expected_document_path, output_dir, job_na
         warnings.append(PERSPECTIVE_WARNING)
     if warnings:
         report["warnings"] = warnings
+    camera, render_px = None, [width, height]
     try:
         with clock.phase("view_setup"):
             call(model, "ClearSelection2", True)
+            if saved["camera"] is not None:
+                call(view, "SetCameraByName", "")  # before turning the view, which would move the user's camera
             if hide_reference_types:
                 call(extension, "SetUserPreferenceToggle", TOGGLE_HIDE_ALL_TYPES, 0, True)
             if perspective and not saved["perspective"]:
@@ -564,6 +698,21 @@ def _render(sw, model, *, process_id, expected_document_path, output_dir, job_na
                 raise ValueError("CreateTransform returned null")
             view.Orientation3 = transform
             call(model, "ViewZoomtofit2")  # the add-in frames the whole model itself
+            if box is not None:
+                camera = TemporaryCamera(sw, model, call, _double_array)
+                fov, aspect = camera.insert()
+                frame = camera_frame(box, rotation, width, height, fov, aspect)
+                render_px = frame["render_px"]
+                if max(render_px) > MAX_RENDER_PX:
+                    raise ValueError(f"zoom_box_mm needs a {render_px[0]} x {render_px[1]} px render; ask for a smaller image")
+                camera.aim(frame)
+                if camera_inside_model(model, call, frame["position"]):
+                    report.setdefault("warnings", []).append(CAMERA_INSIDE_WARNING)
+                report["framing"] = "zoom_box_mm, temporary SOLIDWORKS camera"
+                report["camera"] = {"position_mm": [round(1000 * x, 3) for x in frame["position"]],
+                                    "target_mm": [round(1000 * x, 3) for x in frame["target"]],
+                                    "distance_mm": round(1000 * frame["distance"], 3),
+                                    "fov_deg": round(math.degrees(fov), 3), "render_px": render_px}
             call(model, "ClearSelection2", True)
             call(model, "GraphicsRedraw2")
         with clock.phase("document_check"):
@@ -573,7 +722,7 @@ def _render(sw, model, *, process_id, expected_document_path, output_dir, job_na
             options.OutputFolder = str(job_dir.parent)
             options.ImageFormat = IMAGE_FORMATS[image_format]
             options.IncludeAlpha = bool(include_alpha)
-            options.Width, options.Height = width, height
+            options.Width, options.Height = render_px
             options.DenoiserEnabled = bool(denoiser)
             options.TerminationMode = TERMINATION_QUALITY
             options.FrameCount = frame_count
@@ -612,6 +761,10 @@ def _render(sw, model, *, process_id, expected_document_path, output_dir, job_na
         report["files"] = [{"path": str(p), "bytes": p.stat().st_size} for p in files]
         if result is not True or len(images) != 1:
             raise RuntimeError("Visualize render did not produce exactly one nonempty image")
+        if box is not None:
+            report["camera"]["written_px"] = list(image_size(images[0]) or []) or None
+            crop_centre(images[0], width, height)
+            report["files"] = [{"path": str(p), "bytes": p.stat().st_size} for p in files]
         report["image_path"] = str(images[0])
         report["image_px"] = list(image_size(images[0]) or []) or None
         if report["image_px"] and report["image_px"] != [width, height]:
@@ -619,13 +772,16 @@ def _render(sw, model, *, process_id, expected_document_path, output_dir, job_na
                 f"image is {report['image_px'][0]} x {report['image_px'][1]} px, {width} x {height} was requested")
         report["status"] = "ok"
     finally:
+        failure = sys.exc_info()[1]
         restore_errors = []
         steps = [
+            lambda: camera.remove() if camera is not None else None,
             lambda: setattr(view, "Orientation3", saved["orientation"]),
             lambda: (call(view, "AddPerspective") if saved["perspective"] and not call(view, "HasPerspective")
                      else call(view, "RemovePerspective") if not saved["perspective"] and call(view, "HasPerspective") else None),
             lambda: setattr(view, "Scale2", saved["scale"]),
             lambda: setattr(view, "Translation3", saved["translation"]),
+            lambda: restore_camera(view, saved["camera"]),
             lambda: call(extension, "SetUserPreferenceToggle", TOGGLE_HIDE_ALL_TYPES, 0, saved["hide_all"]),
         ]
         steps += [lambda n=n, v=v: setattr(options, n, v) for n, v in saved_options.items()]
@@ -642,8 +798,17 @@ def _render(sw, model, *, process_id, expected_document_path, output_dir, job_na
                 after = guard()
                 report["after"] = after
                 report["saved_file_unchanged"] = after["file_sha256"] == before["file_sha256"]
+                if camera is not None and after["needs_save"] and not before["needs_save"]:
+                    report.setdefault("warnings", []).append(CAMERA_WARNING)
             except Exception as exc:  # noqa: BLE001
                 report["after_error"] = f"{type(exc).__name__}: {exc}"
+        if failure is not None:  # the report is lost with the exception: what is left in the document must not be
+            left = {"restore_errors": restore_errors, "document_warning":
+                    CAMERA_WARNING if CAMERA_WARNING in report.get("warnings", []) else None}
+            try:
+                failure.cleanup_report = {key: value for key, value in left.items() if value}
+            except Exception:  # noqa: BLE001 - an exception type without attributes keeps its own message
+                pass
     if report["restore_errors"] or report.get("saved_file_unchanged") is not True:
         report["status"] = "warn"
     return report

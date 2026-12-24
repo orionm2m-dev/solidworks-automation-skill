@@ -73,16 +73,12 @@ def test_errors_without_timings_are_unchanged():
     assert "timings_seconds" not in payload and payload["status"] == "error"
 
 
-def test_zoom_box_is_refused_at_once_with_a_specific_suggestion(tmp_path, monkeypatch):
-    def must_not_run(*args, **kwargs):
-        raise AssertionError("an unsupported zoom box must not wait for the SOLIDWORKS lock")
+def test_error_payload_names_what_was_left_in_the_document(tool, monkeypatch):
+    def run(sw, model, **kwargs):
+        exc = RendererError("VISUALIZE_TIMEOUT", "render did not finish in 60 s")
+        exc.cleanup_report = {"restore_errors": ["RuntimeError: camera left"]}
+        raise exc
 
-    monkeypatch.setattr(server, "_run_locked", must_not_run)
-    document = tmp_path / "part.SLDPRT"
-    document.write_bytes(b"part")
-    params = server.SolidWorksVisualizeRenderInput(process_id=731, output_dir=str(tmp_path), job_name="hero",
-                                                   expected_document_path=str(document),
-                                                   zoom_box_mm=[0, 0, 0, 10, 10, 10])
-    result = json.loads(server.solidworks_visualize_render(params))
-    assert result["status"] == "error" and result["error_code"] == "VISUALIZE_FRAMING_UNSUPPORTED"
-    assert "solidworks_render_view" in result["suggestion"]
+    monkeypatch.setattr(render, "run_visualize_render", run)
+    result = json.loads(server.solidworks_visualize_render(tool))
+    assert result["error_code"] == "VISUALIZE_TIMEOUT" and result["restore_errors"] == ["RuntimeError: camera left"]

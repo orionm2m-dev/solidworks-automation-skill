@@ -4897,6 +4897,9 @@ def _tool_error(exc: Exception, response_format: ResponseFormat = ResponseFormat
     timings = getattr(exc, "timings_seconds", None)
     if isinstance(timings, dict):
         payload["timings_seconds"] = timings
+    cleanup = getattr(exc, "cleanup_report", None)
+    if isinstance(cleanup, dict) and cleanup:
+        payload.update(cleanup)
     return _result(payload, response_format)
 
 
@@ -18876,7 +18879,7 @@ class SolidWorksVisualizeRenderInput(ActiveDocumentInput):
     yaw_deg: float = Field(default=20.0, ge=-180, le=180, allow_inf_nan=False, description="Camera turn to the right of the front view, degrees.")
     pitch_deg: float = Field(default=12.0, ge=-180, le=180, allow_inf_nan=False, description="Camera elevation above the front view, degrees.")
     zoom_box_mm: Optional[list[float]] = Field(default=None, min_length=6, max_length=6,
-        description="Not supported: the Visualize add-in fits the whole model in its own camera, so a box returns VISUALIZE_FRAMING_UNSUPPORTED. For an exact frame use solidworks_render_view, or render the whole frame and crop.")
+        description="Model XYZ millimetres: xmin,ymin,zmin,xmax,ymax,zmax; the whole box fits inside the frame, centred. Uses a temporary SOLIDWORKS camera (perspective; its field of view is chosen by SOLIDWORKS and reported in camera.fov_deg) that is deleted afterwards; the document is not saved but becomes marked as modified. Needs pitch_deg within -89..89. Omit to fit the whole model, which leaves the document untouched.")
     perspective: bool = Field(default=True, description="No effect on the frame: the add-in renders the same perspective image for true and false (checked on SOLIDWORKS 2026).")
     hide_reference_types: bool = True
     timeout_seconds: int = Field(default=1200, ge=60, le=7200, strict=True,
@@ -18892,12 +18895,8 @@ class SolidWorksVisualizeRenderInput(ActiveDocumentInput):
     annotations={"readOnlyHint": False, "destructiveHint": False,
                  "idempotentHint": False, "openWorldHint": False})
 def solidworks_visualize_render(params: SolidWorksVisualizeRenderInput) -> str:
-    """Render one photorealistic frame of the active saved part/assembly through the official SOLIDWORKS Visualize Add-in API (2025+): blocks until done, uses the document's appearances and scene, sets yaw/pitch for the frame (perspective has no effect on it) and restores the view; the add-in always fits the whole model, so there is no zoom box (use solidworks_render_view for an exact frame); does not rebuild or save. Requires the SOLIDWORKS Visualize add-in to be loaded. One render at a time per PC; a leftover or orphan Offline Renderer is closed first (it would block every later render), another client's live renderer is reported as VISUALIZE_RENDERER_BUSY, and timeout_seconds bounds the render. timings_seconds shows where the call spent its time (queues, add-in load, view setup, render, restore); missing_decal_images lists decal image files of the document or its loaded components that are not on this PC (the render still runs). The render runs on the SOLIDWORKS main thread (render_thread='main', default); VISUALIZE_ADDIN_THREAD comes only from render_thread='rpc'. image_px is read from the written file when its format allows."""
+    """Render one photorealistic frame of the active saved part/assembly through the official SOLIDWORKS Visualize Add-in API (2025+): blocks until done, uses the document's appearances and scene, sets yaw/pitch for the frame (perspective has no effect on it) and restores the view; the add-in fits the whole model unless zoom_box_mm is given (temporary camera; the image is rendered larger and cropped); does not rebuild or save. Requires the SOLIDWORKS Visualize add-in to be loaded. One render at a time per PC; a leftover or orphan Offline Renderer is closed first (it would block every later render), another client's live renderer is reported as VISUALIZE_RENDERER_BUSY, and timeout_seconds bounds the render. timings_seconds shows where the call spent its time (queues, add-in load, view setup, render, restore); missing_decal_images lists decal image files of the document or its loaded components that are not on this PC (the render still runs). The render runs on the SOLIDWORKS main thread (render_thread='main', default); VISUALIZE_ADDIN_THREAD comes only from render_thread='rpc'. image_px is read from the written file when its format allows."""
     entered = time.monotonic()
-    if params.zoom_box_mm is not None:  # refused at once: nothing to wait for or lock
-        from scripts.sw_visualize_render import FRAMING_SUGGESTION, FRAMING_UNSUPPORTED, renderer_error
-        return _tool_error(renderer_error("VISUALIZE_FRAMING_UNSUPPORTED", FRAMING_UNSUPPORTED, FRAMING_SUGGESTION),
-                           params.response_format)
 
     def op():
         queued = round(time.monotonic() - entered, 2)
