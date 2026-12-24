@@ -4883,6 +4883,8 @@ def _tool_error(exc: Exception, response_format: ResponseFormat = ResponseFormat
     if isinstance(exc, SolidWorksDocumentMismatch):
         payload.update(exc.details)
         payload["suggestion"] = "Verify the target document and retry with its exact path. No automatic window switching is performed."
+    if isinstance(getattr(exc, "suggestion", None), str) and exc.suggestion:
+        payload["suggestion"] = exc.suggestion
     code = getattr(exc, "code", None)
     if code:
         payload["error_code"] = str(code)
@@ -18874,8 +18876,8 @@ class SolidWorksVisualizeRenderInput(ActiveDocumentInput):
     yaw_deg: float = Field(default=20.0, ge=-180, le=180, allow_inf_nan=False, description="Camera turn to the right of the front view, degrees.")
     pitch_deg: float = Field(default=12.0, ge=-180, le=180, allow_inf_nan=False, description="Camera elevation above the front view, degrees.")
     zoom_box_mm: Optional[list[float]] = Field(default=None, min_length=6, max_length=6,
-        description="Model XYZ millimetres: xmin,ymin,zmin,xmax,ymax,zmax; omit to zoom to fit.")
-    perspective: bool = True
+        description="Not supported: the Visualize add-in fits the whole model in its own camera, so a box returns VISUALIZE_FRAMING_UNSUPPORTED. For an exact frame use solidworks_render_view, or render the whole frame and crop.")
+    perspective: bool = Field(default=True, description="The add-in has no projection setting: False is not guaranteed to give a parallel projection.")
     hide_reference_types: bool = True
     timeout_seconds: int = Field(default=1200, ge=60, le=7200, strict=True,
         description="Stop waiting after this time: the own Offline Renderer is closed and the call returns VISUALIZE_TIMEOUT.")
@@ -18888,8 +18890,12 @@ class SolidWorksVisualizeRenderInput(ActiveDocumentInput):
     annotations={"readOnlyHint": False, "destructiveHint": False,
                  "idempotentHint": False, "openWorldHint": False})
 def solidworks_visualize_render(params: SolidWorksVisualizeRenderInput) -> str:
-    """Render one photorealistic frame of the active saved part/assembly through the official SOLIDWORKS Visualize Add-in API (2025+): blocks until done, uses the document's appearances and scene, sets yaw/pitch/perspective for the frame and restores the view; does not rebuild or save. Requires the SOLIDWORKS Visualize add-in to be loaded. One render at a time per PC; a leftover or orphan Offline Renderer is closed first (it would block every later render), another client's live renderer is reported as VISUALIZE_RENDERER_BUSY, and timeout_seconds bounds the render. timings_seconds shows where the call spent its time (queues, add-in load, view setup, render, restore); missing_decal_images lists decal image files of the document or its loaded components that are not on this PC (the render still runs)."""
+    """Render one photorealistic frame of the active saved part/assembly through the official SOLIDWORKS Visualize Add-in API (2025+): blocks until done, uses the document's appearances and scene, sets yaw/pitch/perspective for the frame and restores the view; the add-in always fits the whole model, so there is no zoom box (use solidworks_render_view for an exact frame); does not rebuild or save. Requires the SOLIDWORKS Visualize add-in to be loaded. One render at a time per PC; a leftover or orphan Offline Renderer is closed first (it would block every later render), another client's live renderer is reported as VISUALIZE_RENDERER_BUSY, and timeout_seconds bounds the render. timings_seconds shows where the call spent its time (queues, add-in load, view setup, render, restore); missing_decal_images lists decal image files of the document or its loaded components that are not on this PC (the render still runs). VISUALIZE_ADDIN_THREAD: the add-in failed inside SOLIDWORKS while preparing the scene (seen with bump-mapped appearances). image_px is read from the written file when its format allows."""
     entered = time.monotonic()
+    if params.zoom_box_mm is not None:  # refused at once: nothing to wait for or lock
+        from scripts.sw_visualize_render import FRAMING_SUGGESTION, FRAMING_UNSUPPORTED, renderer_error
+        return _tool_error(renderer_error("VISUALIZE_FRAMING_UNSUPPORTED", FRAMING_UNSUPPORTED, FRAMING_SUGGESTION),
+                           params.response_format)
 
     def op():
         queued = round(time.monotonic() - entered, 2)
