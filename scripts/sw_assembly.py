@@ -6,6 +6,7 @@ SolidWorks 装配体操作工具。
 """
 import math
 import os
+import re
 
 try:
     from .sw_preflight import import_com_dependencies
@@ -1047,6 +1048,37 @@ def find_component_by_name(asm_model, keyword, top_level_only=True, case_sensiti
         if needle in haystack:
             return component
     raise RuntimeError(f"未找到组件: {keyword}")
+
+
+def find_component_at_any_level(asm_model, keyword):
+    """
+    @brief 在装配体的所有层级中查找唯一的组件；有歧义时报错，不会静默选择第一个。
+    @param keyword 组件名（不区分大小写）。依次尝试：完整名称（例如 "sub-1/part-2"）、任意层级的
+           组件自身名称、部分名称。含 "/" 时只接受完整名称；子装配体与其内部组件同时部分匹配时取子装配体。
+    @return 唯一匹配的 IComponent2 对象。
+    """
+    if not keyword:
+        raise ValueError("keyword 不能为空")
+    key = str(keyword).lower()
+    components = {str(safe_get_com_member(c, "Name2")): c
+                  for c in safe_get_com_member(asm_model, "GetComponents", False) or []}
+    own = {name: name.lower().rsplit("/", 1)[-1] for name in components}
+    found = [name for name in components if name.lower() == key]
+    if not found:  # own names have no "/": a path matches only as a full name
+        found = [name for name in components if own[name] == key]
+    if not found:
+        # "pin-1" is not a part of "pin-10", another instance; "din-91" is a part of "din-912-1"
+        part = re.compile(re.escape(key) + (r"(?!\d+$)" if re.search(r"-\d+$", key) else ""))
+        matched = {name for name in components if part.search(own[name])}
+        found = [name for name in matched
+                 if not any(name[:i] in matched for i, char in enumerate(name) if char == "/")]
+    if not found:
+        raise RuntimeError(f"未找到组件: {keyword}")
+    if len(found) > 1:
+        more = f" and {len(found) - 20} more" if len(found) > 20 else ""
+        raise RuntimeError(f"{len(found)} components match {keyword!r}, give the full name: "
+                           + ", ".join(sorted(found)[:20]) + more)
+    return components[found[0]]
 
 
 def suppress_component(asm_model, component_name):

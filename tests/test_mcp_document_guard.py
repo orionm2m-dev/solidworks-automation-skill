@@ -77,7 +77,8 @@ class DocumentTargetTests(unittest.TestCase):
         writer.assert_not_called()
 
     def test_matching_path_writes_the_checked_document(self):
-        model = SimpleNamespace(GetPathName=r"C:\job\part.sldprt", GetTitle="part.sldprt", GetType=1, ForceRebuild3=Mock())
+        model = SimpleNamespace(GetPathName=r"C:\job\part.sldprt", GetTitle="part.sldprt", GetType=1, ForceRebuild3=Mock(),
+                                SetSaveFlag=Mock(), GetSaveFlag=Mock(return_value=True))
         with patch.object(server, "_load_automation_modules"), patch.object(server, "_coinitialize"), \
              patch.object(server, "connect_solidworks", return_value=(SimpleNamespace(ActiveDoc=model), model), create=True), \
              patch.object(server, "get_com_member", side_effect=lambda obj, name: getattr(obj, name), create=True), \
@@ -86,6 +87,7 @@ class DocumentTargetTests(unittest.TestCase):
                 color="#123456", expected_document_path=model.GetPathName)))
         self.assertEqual(result["status"], "ok")
         writer.assert_called_once_with(model, "#123456")
+        model.SetSaveFlag.assert_called_once_with()
         model.ForceRebuild3.assert_called_once_with(False)
 
     def test_active_doc_does_not_fall_back_to_stale_connection_result(self):

@@ -196,6 +196,7 @@ def _load_automation_modules() -> None:
         "add_mate5_checked": assembly.add_mate5_checked,
         "collect_mate_feature_summary": assembly.collect_mate_feature_summary,
         "find_component_by_name": assembly.find_component_by_name,
+        "find_component_at_any_level": assembly.find_component_at_any_level,
         "find_component_by_exact_name": assembly.find_component_by_exact_name,
         "list_component_transforms": assembly.list_component_transforms,
         "set_component_visibility": assembly.set_component_visibility,
@@ -4534,7 +4535,7 @@ class SolidWorksSetAppearanceInput(ActiveDocumentInput):
     color: Optional[str] = Field(default=None, min_length=1, description="Preset name or #RRGGBB color; with library_appearance it replaces the main colour of that appearance and keeps its bump map and finish.")
     library_appearance: Optional[str] = Field(default=None, min_length=5, max_length=400,
         description="SOLIDWORKS library appearance relative to data/graphics/Materials, e.g. plastic/textured/pw-mt11010.p2m; close names are listed when it is not found.")
-    component_keyword: Optional[str] = Field(default=None, description="Required when target=component.")
+    component_keyword: Optional[str] = Field(default=None, description="Required when target=component. Tried in this order: full name (part-1 at the top level, sub-1/part-2 inside a subassembly), own name at any level (part-2), part of an own name; a subassembly wins over its own content. When several match, nothing is changed and their full names are listed.")
     feature_name: Optional[str] = Field(default=None, min_length=1, max_length=240, description="Required when target=feature (or feature_names): exact feature tree name.")
     feature_names: Optional[list[str]] = Field(default=None, min_length=1, max_length=200, description="Several features at once when target=feature.")
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
@@ -8648,6 +8649,12 @@ def _appearance_features(model, params):
     return found
 
 
+def _needs_save(model) -> bool:
+    from scripts.sw_cam_feature_sketch import _call_method as call  # get_com_member hides "member not found"
+
+    return bool(call(model, "GetSaveFlag"))
+
+
 def _set_library_appearance(sw, model, params):
     from scripts.sw_appearance import rgb01
     from scripts.sw_library_appearance import apply_library_appearance, library_root, resolve_library_file
@@ -8660,7 +8667,7 @@ def _set_library_appearance(sw, model, params):
             raise ValueError("component_keyword is required when target=component.")
         if int(get_com_member(model, "GetType")) != 2:
             raise RuntimeError("Component appearance requires an active assembly.")
-        component = find_component_by_name(model, params.component_keyword)
+        component = find_component_at_any_level(model, params.component_keyword)
         targets = [(str(get_com_member(component, "Name2")), component)]
     elif params.target == AppearanceTarget.FEATURE:
         targets = _appearance_features(model, params)
@@ -8676,6 +8683,7 @@ def _set_library_appearance(sw, model, params):
             results[name] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
     get_com_member(model, "GraphicsRedraw2")
     return {"status": "ok" if all(r["ok"] for r in results.values()) else "failed", "target": params.target.value,
+            "needs_save": _needs_save(model),
             "library_appearance": params.library_appearance, "color": params.color, "results": results,
             "document": _model_summary(model)}
 
@@ -8693,9 +8701,12 @@ def _set_library_appearance(sw, model, params):
 def solidworks_set_appearance(params: SolidWorksSetAppearanceInput) -> str:
     """Set a color or a SOLIDWORKS library appearance (.p2m, optionally recoloured) on the active document, an assembly
     component or features. With both, the main colour of the appearance is replaced and its bump map and finish stay, in
-    SOLIDWORKS and in Visualize. On a feature it also replaces appearances of its faces, which would hide it."""
+    SOLIDWORKS and in Visualize. On a feature it also replaces appearances of its faces, which would hide it. The
+    document is marked modified, not saved."""
 
     def op():
+        from scripts.sw_cam_feature_sketch import _call_method as call
+
         _sw, model = _active_model_required(params)
         if params.library_appearance is not None:
             return _set_library_appearance(_sw, model, params)
@@ -8707,7 +8718,7 @@ def solidworks_set_appearance(params: SolidWorksSetAppearanceInput) -> str:
                 raise ValueError("component_keyword is required when target=component.")
             if int(get_com_member(model, "GetType")) != 2:
                 raise RuntimeError("Component appearance requires an active assembly.")
-            component = find_component_by_name(model, params.component_keyword)
+            component = find_component_at_any_level(model, params.component_keyword)
             ok = set_component_appearance(component, params.color)
         elif params.target == AppearanceTarget.FEATURE:
             from scripts.sw_library_appearance import faces_with_own_appearance
@@ -8718,9 +8729,13 @@ def solidworks_set_appearance(params: SolidWorksSetAppearanceInput) -> str:
             component = None
         else:
             raise ValueError(f"Unsupported target: {params.target}")
+        # SOLIDWORKS does not count a colour as a change. Marked before the rebuild and also when the readback failed:
+        # the colour may be in the document already.
+        call(model, "SetSaveFlag")
         model.ForceRebuild3(False)
         return {
             "status": "ok" if ok else "failed",
+            "needs_save": _needs_save(model),
             "target": params.target.value,
             "color": params.color,
             "feature_name": params.feature_name if params.target == AppearanceTarget.FEATURE else None,
