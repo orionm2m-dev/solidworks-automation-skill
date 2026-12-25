@@ -132,6 +132,7 @@ def _apply(model, path, kind, target, color, byref):
         entities += [face for face in call(target, "GetFaces") or [] if _own_appearance(face)]
     extension = model.Extension
     _add(extension, path, entities, byref)
+    call(model, "SetSaveFlag")  # SOLIDWORKS does not count it as a change: closing would drop it silently
     material = _added(extension, path, color)
     result = {"ok": material is not None, "face_appearances_replaced": len(entities) - 1}
     if material is not None:

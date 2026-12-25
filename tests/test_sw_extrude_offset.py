@@ -180,6 +180,12 @@ class FakeDocument:
     def ForceRebuild3(self, top_only):
         self.rebuilt = True
 
+    def SetSaveFlag(self):
+        self.dirty = True
+
+    def GetSaveFlag(self):
+        return getattr(self, "dirty", False)
+
 
 def test_set_appearance_paints_named_feature(monkeypatch) -> None:
     painted = []
@@ -195,7 +201,7 @@ def test_set_appearance_paints_named_feature(monkeypatch) -> None:
         target="feature", feature_name="Fillet1", color="#101010")))
 
     assert painted == [("Fillet1", "#101010")] and document.rebuilt
-    assert result["status"] == "ok" and result["feature_name"] == "Fillet1"
+    assert result["status"] == "ok" and result["feature_name"] == "Fillet1" and result["needs_save"] is True
 
     with pytest.raises(ValueError, match="Feature not found"):
         server.solidworks_set_appearance(server.SolidWorksSetAppearanceInput(
