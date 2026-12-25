@@ -4531,10 +4531,21 @@ class SolidWorksSetAppearanceInput(ActiveDocumentInput):
     """Input for setting document or component appearance color."""
 
     target: AppearanceTarget = Field(default=AppearanceTarget.DOCUMENT, description="Appearance target.")
-    color: str = Field(..., min_length=1, description="Preset name or #RRGGBB color.")
+    color: Optional[str] = Field(default=None, min_length=1, description="Preset name or #RRGGBB color; with library_appearance it replaces the main colour of that appearance and keeps its bump map and finish.")
+    library_appearance: Optional[str] = Field(default=None, min_length=5, max_length=400,
+        description="SOLIDWORKS library appearance relative to data/graphics/Materials, e.g. plastic/textured/pw-mt11010.p2m; close names are listed when it is not found.")
     component_keyword: Optional[str] = Field(default=None, description="Required when target=component.")
-    feature_name: Optional[str] = Field(default=None, min_length=1, max_length=240, description="Required when target=feature: exact feature tree name.")
+    feature_name: Optional[str] = Field(default=None, min_length=1, max_length=240, description="Required when target=feature (or feature_names): exact feature tree name.")
+    feature_names: Optional[list[str]] = Field(default=None, min_length=1, max_length=200, description="Several features at once when target=feature.")
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
+
+    @model_validator(mode="after")
+    def appearance_given(self):
+        if self.color is None and self.library_appearance is None:
+            raise ValueError("Give color, library_appearance or both")
+        if self.feature_name is not None and self.feature_names is not None:
+            raise ValueError("Give feature_name or feature_names, not both")
+        return self
 
 
 class SolidWorksRotaryMotorInput(ActiveDocumentInput):
@@ -8625,6 +8636,50 @@ def solidworks_add_concentric_mate(params: SolidWorksConcentricMateInput) -> str
     return _run_locked(op, params.response_format)
 
 
+def _appearance_features(model, params):
+    """[(name, feature)] of a target=feature request; every name is checked before anything is changed."""
+    names = params.feature_names or ([params.feature_name] if params.feature_name else [])
+    if not names:
+        raise ValueError("feature_name is required when target=feature (or feature_names).")
+    found = [(name, model.FeatureByName(name)) for name in dict.fromkeys(names)]
+    missing = [name for name, feature in found if feature is None]
+    if missing:
+        raise ValueError("Feature not found: " + ", ".join(missing))
+    return found
+
+
+def _set_library_appearance(sw, model, params):
+    from scripts.sw_appearance import rgb01
+    from scripts.sw_library_appearance import apply_library_appearance, library_root, resolve_library_file
+
+    if params.color is not None:
+        rgb01(params.color)
+    path = resolve_library_file(library_root(sw), params.library_appearance)
+    if params.target == AppearanceTarget.COMPONENT:
+        if not params.component_keyword:
+            raise ValueError("component_keyword is required when target=component.")
+        if int(get_com_member(model, "GetType")) != 2:
+            raise RuntimeError("Component appearance requires an active assembly.")
+        component = find_component_by_name(model, params.component_keyword)
+        targets = [(str(get_com_member(component, "Name2")), component)]
+    elif params.target == AppearanceTarget.FEATURE:
+        targets = _appearance_features(model, params)
+    else:
+        if int(get_com_member(model, "GetType")) != 1:
+            raise RuntimeError("A library appearance on the whole document requires a part; use target=component in an assembly.")
+        targets = [("document", model)]
+    results = {}
+    for name, target in targets:
+        try:
+            results[name] = apply_library_appearance(model, path, params.target.value, target, params.color)
+        except Exception as exc:  # the others are already applied: report each one
+            results[name] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    get_com_member(model, "GraphicsRedraw2")
+    return {"status": "ok" if all(r["ok"] for r in results.values()) else "failed", "target": params.target.value,
+            "library_appearance": params.library_appearance, "color": params.color, "results": results,
+            "document": _model_summary(model)}
+
+
 @mcp.tool(
     name="solidworks_set_appearance",
     title="Set SolidWorks Appearance",
@@ -8636,10 +8691,14 @@ def solidworks_add_concentric_mate(params: SolidWorksConcentricMateInput) -> str
     },
 )
 def solidworks_set_appearance(params: SolidWorksSetAppearanceInput) -> str:
-    """Set appearance color on the active document, an assembly component, or the faces of one feature."""
+    """Set a color or a SOLIDWORKS library appearance (.p2m, optionally recoloured) on the active document, an assembly
+    component or features. With both, the main colour of the appearance is replaced and its bump map and finish stay, in
+    SOLIDWORKS and in Visualize. On a feature it also replaces appearances of its faces, which would hide it."""
 
     def op():
         _sw, model = _active_model_required(params)
+        if params.library_appearance is not None:
+            return _set_library_appearance(_sw, model, params)
         if params.target == AppearanceTarget.DOCUMENT:
             ok = set_document_appearance(model, params.color)
             component = None
@@ -8651,12 +8710,11 @@ def solidworks_set_appearance(params: SolidWorksSetAppearanceInput) -> str:
             component = find_component_by_name(model, params.component_keyword)
             ok = set_component_appearance(component, params.color)
         elif params.target == AppearanceTarget.FEATURE:
-            if not params.feature_name:
-                raise ValueError("feature_name is required when target=feature.")
-            feature = model.FeatureByName(params.feature_name)
-            if feature is None:
-                raise ValueError(f"Feature not found: {params.feature_name}")
-            ok = set_feature_appearance(feature, params.color)
+            from scripts.sw_library_appearance import faces_with_own_appearance
+            features = _appearance_features(model, params)
+            results = {name: set_feature_appearance(feature, params.color) for name, feature in features}
+            hidden = {name: count for name, feature in features if (count := faces_with_own_appearance(feature))}
+            ok = all(results.values())
             component = None
         else:
             raise ValueError(f"Unsupported target: {params.target}")
@@ -8666,6 +8724,10 @@ def solidworks_set_appearance(params: SolidWorksSetAppearanceInput) -> str:
             "target": params.target.value,
             "color": params.color,
             "feature_name": params.feature_name if params.target == AppearanceTarget.FEATURE else None,
+            **({"features": results} if params.feature_names and params.target == AppearanceTarget.FEATURE else {}),
+            **({"warning": f"faces with their own appearance hide the feature colour: {hidden}; to recolour them too use "
+                           "library_appearance='color.p2m' with this color"}
+               if params.target == AppearanceTarget.FEATURE and hidden else {}),
             "component": _component_summary(component) if component else None,
             "document": _model_summary(model),
         }
