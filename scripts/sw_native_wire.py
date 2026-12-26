@@ -2,7 +2,7 @@
 from __future__ import annotations
 import json, math, os, subprocess
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 # @brief 允许最大合法规格通过标准输入传输，同时限制本机子进程的请求体积。
@@ -78,9 +78,11 @@ class DecalInput(Target):
     mirror_width: bool = False
     mirror_height: bool = False
     use_alpha: bool = False
+    picture_up: Optional[tuple[float,float,float]] = Field(default=None,description='Model direction the top of the picture points to, for example [0,1,0]; rotation_deg is added to it. Flat faces only. Omit to keep the default direction, returned as picture_up.')
     @model_validator(mode='after')
     def check(self):
         if any(abs(v)>10000 for v in self.point_mm): raise ValueError('Coordinate exceeds 10 m')
+        if self.picture_up is not None and not 1e-6<math.hypot(*self.picture_up)<1e6: raise ValueError('picture_up must be a non-zero direction')
         return self
 
 class FaceColorInput(Target):
@@ -167,10 +169,21 @@ def register_tools(mcp, connect, run_locked, response_enum):
 
     @mcp.tool(name='solidworks_add_face_decal',annotations={'readOnlyHint':False,'destructiveHint':False})
     def decal(params:DecalInput)->str:
-        """把图片作为贴图铺满指定特征上经过给定点的面（Surface 映射）；可旋转、镜像并使用图片透明通道；不保存。"""
+        """把图片作为贴图铺满指定特征上经过给定点的面（Surface 映射）；可旋转、镜像并使用图片透明通道；不保存。
+
+        On flat faces the size is set explicitly. At 0, 90, 180 and 270 degrees (counter-clockwise, seen from
+        outside) the picture is fitted to the face exactly; at other angles it keeps its proportions from 0 degrees
+        and is enlarged until it covers the face, so its edges are cut off. The answer gives width_mm, height_mm and the model directions
+        picture_right and picture_up (before mirroring). The default direction depends on the face normal: set
+        picture_up to choose it. A picture that SOLIDWORKS mirrors by itself is laid again (corrected_by_tool).
+        On curved faces and some flat ones (oblique to all model axes, tilted by almost 45 degrees, or with surface
+        axes turned within the face) the direction cannot be told: SOLIDWORKS then chooses size and direction
+        (placement "solidworks_fit"), picture_up is refused and nothing is corrected. Follow the warning and check a rendered view.
+        Add decals last: when a later feature changes the face, SOLIDWORKS moves, resizes or mirrors its decal
+        without an error; then clear the decals and add them again."""
         path=Path(params.image_path)
         if not path.is_absolute() or not path.is_file() or path.suffix.lower() not in {'.png','.jpg','.jpeg','.bmp','.tif','.tiff'}: raise ValueError('Existing absolute image path required')
-        return run(params,'decal',feature_name=params.feature_name,point_mm=list(params.point_mm),image_path=str(path),rotation_deg=params.rotation_deg,mirror_width=params.mirror_width,mirror_height=params.mirror_height,use_alpha=params.use_alpha)
+        return run(params,'decal',feature_name=params.feature_name,point_mm=list(params.point_mm),image_path=str(path),rotation_deg=params.rotation_deg,mirror_width=params.mirror_width,mirror_height=params.mirror_height,use_alpha=params.use_alpha,picture_up=None if params.picture_up is None else list(params.picture_up))
 
     @mcp.tool(name='solidworks_clear_decals',annotations={'readOnlyHint':False,'destructiveHint':True})
     def clear_decals(params:Target)->str:
