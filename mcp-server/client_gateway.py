@@ -20,6 +20,7 @@ import contextlib
 import hashlib
 import hmac
 import json
+import math
 import ntpath
 import os
 import platform
@@ -78,6 +79,7 @@ class GatewayConfig:
     release: str = ""
     clients_file: str = ""
     max_solidworks: int = 0  # 0: no limit on SOLIDWORKS processes started through this node
+    solidworks_memory_warn_gb: float = 10.0  # 0: never advise a client to restart its SOLIDWORKS
     inline_clients: list[ClientConfig] | None = None  # clients written in the config itself (loaded configs)
 
     @staticmethod
@@ -89,10 +91,14 @@ class GatewayConfig:
         inline = parse_clients(data.get("clients", []))
         clients = merge_clients(inline, load_clients_file(clients_file) if clients_file else [])
         child = data["child"]
+        memory_warn_gb = float(data.get("solidworks_memory_warn_gb", 10))
+        if not (math.isfinite(memory_warn_gb) and memory_warn_gb >= 0):
+            raise ValueError("solidworks_memory_warn_gb must be 0 (no advice) or a positive number of GiB")
         return GatewayConfig(clients=clients, workspace_root=data["workspace_root"], child_command=child["command"],
                              child_args=list(child.get("args", [])), child_env=dict(child.get("env", {})),
                              idle_seconds=float(data.get("idle_seconds", 1800)), release=str(data.get("release", "")),
                              clients_file=clients_file, max_solidworks=int(data.get("max_solidworks", 0)),
+                             solidworks_memory_warn_gb=memory_warn_gb,
                              inline_clients=inline)
 
 
@@ -363,6 +369,39 @@ def _image_of(kernel, handle) -> str | None:
     size = wintypes.DWORD(32768)
     text = ctypes.create_unicode_buffer(size.value)
     return text.value if kernel.QueryFullProcessImageNameW(handle, 0, text, ctypes.byref(size)) else None
+
+
+def process_reserved_gb(pid: int) -> float | None:
+    """@brief Memory a process has reserved (private bytes, GiB; Windows), None if it is gone or unreadable.
+
+    Not the working set: Windows moves idle pages to the page file, so a large idle process looks small there while its
+    reserved memory still fills the page file and the disk under it."""
+    if os.name != "nt":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    class Counters(ctypes.Structure):  # PROCESS_MEMORY_COUNTERS_EX
+        _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
+                    *((name, ctypes.c_size_t) for name in (
+                        "PeakWorkingSetSize", "WorkingSetSize", "QuotaPeakPagedPoolUsage", "QuotaPagedPoolUsage",
+                        "QuotaPeakNonPagedPoolUsage", "QuotaNonPagedPoolUsage", "PagefileUsage", "PeakPagefileUsage",
+                        "PrivateUsage"))]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.K32GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD]
+    handle = kernel.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return None
+    handle = wintypes.HANDLE(handle)
+    counters = Counters(cb=ctypes.sizeof(Counters))
+    try:
+        if not kernel.K32GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
+            return None
+        return round(counters.PrivateUsage / 1024 ** 3, 1)
+    finally:
+        kernel.CloseHandle(handle)
 
 
 def process_children(parent: int) -> list[int]:
@@ -957,7 +996,19 @@ class Gateway:
             self.leases.release(exited)
             if child.bound_pid == exited:
                 child.bound_pid = None
-        return _annotate(result, self.node_name(), client.name, _failed_launch_note(failed))
+        return _annotate(result, self.node_name(), client.name, {**_failed_launch_note(failed), **self._memory_note(client.name)})
+
+    def _memory_note(self, client: str) -> dict:
+        """@brief Advice to restart the client's own SOLIDWORKS once it has reserved too much memory, else {}."""
+        pid, limit = self.leases.of_client(client), self.config.solidworks_memory_warn_gb
+        reserved = process_reserved_gb(pid) if pid is not None and limit else None
+        if reserved is None or reserved < limit:
+            return {}
+        return {"solidworks_memory_warning": {
+            "process_id": pid, "reserved_gb": reserved, "limit_gb": limit,
+            "advice": "SOLIDWORKS keeps this memory until it ends: finish the current model, save and close your documents, end "
+                      "SOLIDWORKS with solidworks_exit_empty_session and start a new one. If it answered exit_not_observed, "
+                      "SOLIDWORKS is already ending: do not repeat it, wait until node_status no longer shows the process"}}
 
     async def _identify(self, child: Child) -> tuple[int, float] | None:
         """@brief Process number and creation time of a client's server: the parent of every SOLIDWORKS it starts."""
@@ -1075,6 +1126,7 @@ class Gateway:
     def gateway_tool(self, client: ClientConfig, name: str, args: dict) -> dict:
         workspace = workspace_of(self.config, client)
         if name == "node_status":
+            processes = solidworks_processes(self.leases.snapshot(), client.name)
             return {"status": "ok", "node": self.node_name(), "platform": platform.platform(), "release": self.config.release,
                     "client": client.name, "workspace": workspace, "uptime_seconds": round(time.time() - self.started),
                     "your_process_id": self.leases.of_client(client.name),
@@ -1082,7 +1134,9 @@ class Gateway:
                     **({"launch_in_progress": flight} if (flight := self._launch_in_progress(client.name)) else {}),
                     **({"leases_not_saved": self.leases.save_error} if self.leases.save_error else {}),
                     "your_server_rebound": getattr(self.children.get(client.name), "rebind", None),
-                    "solidworks_processes": _private_processes(solidworks_processes(self.leases.snapshot(), client.name)),
+                    "solidworks_processes": _private_processes(processes),
+                    "solidworks_memory": _process_memory(processes, self.config.solidworks_memory_warn_gb),
+                    **self._memory_note(client.name),
                     "active_clients": sum(1 for c in list(self.children.values()) if not c.stopping),
                     "max_solidworks": self.config.max_solidworks or None, "clients_file_ok": self.clients_error is None,
                     "drafts_allowed": client.allow_drafts}
@@ -1197,6 +1251,17 @@ def _private_processes(rows: list[dict]) -> dict:
             "not_through_gateway": sum(r["owner"] == "not_leased" for r in rows)}
 
 
+def _process_memory(rows: list[dict], limit_gb: float) -> list[dict]:
+    """@brief Memory reserved by every SOLIDWORKS on the node, largest first; process numbers only of the caller's own."""
+    memory = []
+    for row in rows:
+        reserved = process_reserved_gb(row["process_id"])
+        memory.append({"owner": row["owner"], **({"process_id": row["process_id"]} if row["owner"] == "you" else {}),
+                       "reserved_gb": reserved,
+                       "restart_advised": bool(limit_gb) and reserved is not None and reserved >= limit_gb})
+    return sorted(memory, key=lambda r: -(r["reserved_gb"] or 0))
+
+
 def _json_result(payload: dict, is_error: bool = False) -> types.CallToolResult:
     return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))],
                                 isError=is_error)
@@ -1222,9 +1287,28 @@ def _failed_launch_note(pid: int | None) -> dict:
     return {} if pid is None else {"your_failed_launch": {"process_id": pid, "advice": failed_launch_advice(pid)}}
 
 
+def _annotate_structured(structured: Any, node: str, notes: dict) -> Any:
+    """@brief The same notes in structuredContent: some clients show the model only that and drop the text blocks.
+
+    Tools that return text have it there as {"result": "<the text>"}; it stays a string, as their output schema demands.
+    Anything else passes unchanged, clients validate it against the schema."""
+    if not (isinstance(structured, dict) and set(structured) == {"result"} and isinstance(structured["result"], str)):
+        return structured
+    text = structured["result"]
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return {"result": f"{text}\n\n{json.dumps(notes, ensure_ascii=False)}"} if notes else structured
+    if not isinstance(data, dict):
+        return structured
+    data.setdefault("node", node)
+    return {"result": json.dumps({**data, **notes}, ensure_ascii=False)}
+
+
 def _annotate(result: types.CallToolResult, node: str, client: str, extra: dict | None = None) -> types.CallToolResult:
     """@brief Add the node name to JSON results so a caller always sees where a call ran."""
-    content, extra = [], dict(extra or {})
+    content, notes = [], dict(extra or {})
+    extra = dict(notes)
     for item in result.content:
         text = getattr(item, "text", None)
         if text:
@@ -1240,15 +1324,14 @@ def _annotate(result: types.CallToolResult, node: str, client: str, extra: dict 
         content.append(item)
     if extra:  # no JSON object to put it into
         content.append(types.TextContent(type="text", text=json.dumps(extra, ensure_ascii=False)))
-    # Clients validate structuredContent of tools with an output schema: pass it through unchanged.
     return types.CallToolResult(content=content, isError=result.isError,
-                                structuredContent=getattr(result, "structuredContent", None),
+                                structuredContent=_annotate_structured(getattr(result, "structuredContent", None), node, notes),
                                 **({"_meta": result.meta} if getattr(result, "meta", None) else {}))
 
 
 def gateway_tool_definitions() -> list[types.Tool]:
     return [
-        types.Tool(name="node_status", description="This SOLIDWORKS node: host, release, your workspace, your process and the SOLIDWORKS processes on the node with their owners. Read-only.",
+        types.Tool(name="node_status", description="This SOLIDWORKS node: host, release, your workspace, your process, and the SOLIDWORKS processes on the node with their owners and reserved memory (restart_advised: end it and start a new one after the current model). Read-only.",
                    inputSchema={"type": "object", "properties": {}, "additionalProperties": False}),
         types.Tool(name="close_failed_launch", description="End the SOLIDWORKS process of your own solidworks_connect launch that started but could not be attached to (SW_EXECUTABLE_LAUNCH_UNCERTAIN); node_status shows it as your_failed_launch. Also ends a launch that hangs long past its wait_seconds (launch_in_progress). Refused for any other process and while a document is open in it.",
                    inputSchema={"type": "object", "properties": {"process_id": {"type": "integer", "minimum": 1}},
@@ -1365,7 +1448,7 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Shared HTTP gateway for the SOLIDWORKS MCP server")
     parser.add_argument("--config", required="--selftest" not in (sys.argv if argv is None else argv),
                         help="JSON: workspace_root, child, clients and/or clients_file (name, token_sha256, allowed_roots), "
-                             "max_solidworks, idle_seconds, release")
+                             "max_solidworks, solidworks_memory_warn_gb, idle_seconds, release")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8790)
     parser.add_argument("--selftest", metavar="SERVER_PY",

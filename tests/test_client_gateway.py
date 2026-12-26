@@ -2,6 +2,7 @@
 import asyncio
 import base64
 import json
+import os
 import socket
 import sys
 import threading
@@ -302,6 +303,62 @@ def test_clients_file_is_reloaded_and_revocation_stops_the_child(tmp_path):
     assert gw.client_for("Bearer tok-s2").name == "remote:s2" and gw.clients_error
 
 
+def test_status_shows_reserved_memory_without_naming_other_clients(tmp_path, monkeypatch):
+    gw = g.Gateway(config(tmp_path))
+    alice, bob = gw.config.clients
+    gw.leases._create_time = lambda pid: 1.0
+    gw.leases.claim(11, "alice")
+    gw.leases.claim(22, "bob")
+    reserved = {11: 9.9, 22: 23.9, 33: None}
+    monkeypatch.setattr(g, "process_reserved_gb", lambda pid: reserved[pid])
+    monkeypatch.setattr(g, "solidworks_processes", lambda leases, caller: [
+        {"process_id": pid, "owner": "you" if leases.get(pid) == caller else "other_client" if pid in leases else "not_leased"}
+        for pid in (11, 22, 33)])
+    seen = gw.gateway_tool(alice, "node_status", {})
+    assert seen["solidworks_memory"] == [
+        {"owner": "other_client", "reserved_gb": 23.9, "restart_advised": True},
+        {"owner": "you", "process_id": 11, "reserved_gb": 9.9, "restart_advised": False},
+        {"owner": "not_leased", "reserved_gb": None, "restart_advised": False}]
+    assert "solidworks_memory_warning" not in seen and "bob" not in json.dumps(seen) and "22" not in json.dumps(seen["solidworks_memory"])
+    warned = gw.gateway_tool(bob, "node_status", {})["solidworks_memory_warning"]
+    assert warned["process_id"] == 22 and warned["reserved_gb"] == 23.9 and "solidworks_exit_empty_session" in warned["advice"]
+    # Waiting is right only once ExitApp was called; after a refusal (open documents) the process never ends by itself.
+    assert "If it answered exit_not_observed, SOLIDWORKS is already ending: do not repeat it" in warned["advice"]
+    reserved[11] = 10.0  # the limit itself counts
+    assert gw._memory_note("alice")["solidworks_memory_warning"]["limit_gb"] == 10
+    gw.config.solidworks_memory_warn_gb = 0
+    assert gw._memory_note("bob") == {}
+    assert not any(r["restart_advised"] for r in gw.gateway_tool(bob, "node_status", {})["solidworks_memory"])
+
+
+def _answer(text, structured):
+    return g.types.CallToolResult(content=[g.types.TextContent(type="text", text=text)], structuredContent=structured)
+
+
+def test_notes_reach_clients_that_show_only_structured_content():
+    notes = {"solidworks_memory_warning": {"process_id": 7}}
+    body = json.dumps({"status": "ok", "имя": "деталь"}, ensure_ascii=False)
+    done = g._annotate(_answer(body, {"result": body}), "node-1", "alice", notes)
+    assert json.loads(done.structuredContent["result"]) == json.loads(done.content[0].text) == {
+        "status": "ok", "имя": "деталь", "node": "node-1", **notes}
+    text = g._annotate(_answer("| a |", {"result": "| a |"}), "node-1", "alice", notes)  # a markdown answer
+    assert text.content[0].text == "| a |" and json.loads(text.content[1].text) == notes
+    assert text.structuredContent["result"].startswith("| a |\n\n") and "solidworks_memory_warning" in text.structuredContent["result"]
+    quiet = g._annotate(_answer("| a |", {"result": "| a |"}), "node-1", "alice")
+    assert quiet.structuredContent == {"result": "| a |"} and len(quiet.content) == 1
+    for other in (None, {"result": 5}, {"result": "[1]"}, {"result": "x", "more": 1}, {"rows": []}):  # their schema is not ours
+        assert g._annotate(_answer(body, other), "node-1", "alice", notes).structuredContent == other
+
+
+@pytest.mark.skipif(not WIN, reason="reads a Windows process")
+def test_reserved_memory_of_a_process_is_read_and_grows(tmp_path):
+    before = g.process_reserved_gb(os.getpid())
+    block = bytearray(300 * 1024 * 1024)
+    grown = g.process_reserved_gb(os.getpid()) - before  # 0.29 GiB, both readings rounded to 0.1
+    assert 0 <= before < 20 and 0.15 < grown < 0.45 and len(block)
+    assert g.process_reserved_gb(0) is None
+
+
 def test_config_load_validates_clients(tmp_path):
     clients = tmp_path / "clients.json"
     _write_clients(clients, [("remote:s1", "tok-s1")])
@@ -311,6 +368,13 @@ def test_config_load_validates_clients(tmp_path):
     path.write_text(json.dumps(base), encoding="utf-8")
     loaded = g.GatewayConfig.load(path)
     assert [c.name for c in loaded.clients] == ["local", "remote:s1"] and loaded.max_solidworks == 3
+    assert loaded.solidworks_memory_warn_gb == 10
+    path.write_text(json.dumps({**base, "solidworks_memory_warn_gb": 0}), encoding="utf-8")
+    assert g.GatewayConfig.load(path).solidworks_memory_warn_gb == 0
+    for wrong in (-1, "nan", "inf"):
+        path.write_text(json.dumps({**base, "solidworks_memory_warn_gb": wrong}), encoding="utf-8")
+        with pytest.raises(ValueError, match="solidworks_memory_warn_gb"):
+            g.GatewayConfig.load(path)
     for bad in ([{"name": "x y", "token_sha256": "0" * 64}], [{"name": "x", "token_sha256": "abc"}],
                 [{"name": "remote:s1", "token_sha256": "0" * 64}], [{"name": "z", "token_sha256": g.token_digest("tok-s1")}]):
         path.write_text(json.dumps({**base, "clients": bad}), encoding="utf-8")
@@ -534,7 +598,7 @@ async def _session_calls(url, token, calls):
 
 
 @pytest.mark.skipif(not WIN, reason="workspace paths are Windows paths")
-def test_two_clients_are_isolated_over_http(running_gateway):
+def test_two_clients_are_isolated_over_http(running_gateway, monkeypatch):
     gw, url = running_gateway
     launch = {"params": {"launch_new_instance": True, "launch_mode": "executable",
                          "startup_receipt_path": str(Path(gw.config.workspace_root, "alice", "r.json"))}}
@@ -553,6 +617,12 @@ def test_two_clients_are_isolated_over_http(running_gateway):
     assert b[2][0] is True and b[2][1]["error_code"] == "GATEWAY_PROCESS_OWNED_BY_OTHER_CLIENT"
     assert b[3][0] is True and b[3][1]["error_code"] == "GATEWAY_PATH_OUTSIDE_ROOTS"
     assert b[4][1]["client"] == "bob" and b[4][1]["your_process_id"] is None
+    monkeypatch.setattr(g, "process_reserved_gb", lambda pid: 12.5)
+    heavy = asyncio.run(_session_calls(url, "tok-a", [("whoami", {})]))[1][1]
+    assert heavy["client"] == "alice" and heavy["solidworks_memory_warning"]["process_id"] == 4242
+    light = asyncio.run(_session_calls(url, "tok-b", [("whoami", {})]))[1][1]
+    assert "solidworks_memory_warning" not in light  # another client's process is not its business
+    monkeypatch.undo()
     again = asyncio.run(_session_calls(url, "tok-a", [("whoami", {})]))
     assert again[1][1]["child_pid"] == a[1][1]["child_pid"]  # reconnect reuses alice's server process
     gw.children["alice"].stop()  # idle stop or gateway restart: alice's server process is gone
