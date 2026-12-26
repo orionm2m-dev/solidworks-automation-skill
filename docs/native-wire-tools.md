@@ -7,7 +7,7 @@
 - `solidworks_import_step_part`：导入到新的多实体 SLDPRT；恢复全局导入选项，拒绝覆盖，返回每个实体供审查。原始目标文档不保存。
 - `solidworks_replace_component_preserving_transform`：只支持唯一的顶层固定实例，零件或子装配体均可，也可用零件替换子装配体；替换前后只比较顶层组件，保持变换和其他顶层组件引用，不保存。
 - `solidworks_set_face_appearance`：给指定特征上经过给定点的单个面着色并回读，不保存。
-- `solidworks_add_face_decal`：把图片作为贴图铺满指定特征上经过给定点的面（Surface 映射），可旋转、镜像、使用透明通道；回读文档与面的贴图数量，不保存。
+- `solidworks_add_face_decal`：把图片作为贴图铺满指定特征上经过给定点的面（Surface 映射），可旋转、镜像、使用透明通道；平面上显式设置并回读宽高，0/90/180/270° 时正好铺满，其他角度保持比例并放大到盖住整个面（边缘被裁切），返回 `width_mm`、`height_mm` 以及图片右、上方向（模型坐标），`picture_up` 可指定图片上方向；SOLIDWORKS 自行左右翻转的图片会被删除并反向重放（`corrected_by_tool`）；曲面与部分平面（对三个模型轴都倾斜、倾角接近但不等于 45°、或曲面参数方向在面内转过一定角度）无法确定方向，仍由 SOLIDWORKS 自动铺满且不作翻转修正，也不接受 `picture_up`（`placement: "solidworks_fit"`），须按 `warning` 查看渲染图；贴图应最后添加：之后的特征若改变该面，SOLIDWORKS 会不报错地移动、缩放或翻转贴图，此时需清除并重新添加；回读文档与面的贴图数量，不保存。
 - `solidworks_clear_decals`：删除当前零件的全部贴图并回读数量，不保存。
 - `solidworks_exclude_reviewed_bodies`：按已审查的精确实体名称建立 DeleteBody 特征，保留原始导入历史，不保存。
 

@@ -33,6 +33,33 @@ class NativeWireInputTests(unittest.TestCase):
         with self.assertRaises(ValidationError): DecalInput(**base,point_mm=[1,2,float('inf')])
         with self.assertRaises(ValidationError): DecalInput(**base,point_mm=[1,2,3],rotation_deg=720)
         with self.assertRaises(ValidationError): DecalInput(**base,point_mm=[1,2,3],script='arbitrary')
+    def test_decal_picture_up_is_an_optional_non_zero_direction(self):
+        base=dict(expected_document_path='C:/part.SLDPRT',feature_name='Label',image_path='C:/label.png',point_mm=[1,2,3])
+        self.assertIsNone(DecalInput(**base).picture_up)
+        self.assertEqual(DecalInput(**base,picture_up=[0,1,0]).picture_up,(0,1,0))
+        for wrong in ([0,0,0],[0,1],[0,float('nan'),1]):
+            with self.assertRaises(ValidationError): DecalInput(**base,picture_up=wrong)
+    def test_decal_size_is_explicit_and_read_back(self):
+        # 自动铺满只用于方向无法确定的面；宽高必须从文档中的贴图回读
+        cs=source('.cs')
+        block=cs[cs.index('static IRenderMaterial PutDecal'):cs.index('public static string Run')]
+        self.assertIn('material.FitHeight=place==null;material.FitWidth=place==null;',block)
+        self.assertIn('Decal size readback mismatch',block)
+        # 拒绝 picture_up 必须发生在修改文档设置之前
+        self.assertLess(block.index('Placement(face,r)'),block.index('SetUserPreferenceToggle(store'))
+        self.assertIn('FirstOrDefault(x=>x.DecalID==id)',block)
+    def test_mirrored_decal_is_laid_again_and_checked(self):
+        # SOLIDWORKS 可能自行左右翻转图片：先删除再反向放置，并回读方向
+        cs=source('.cs')
+        block=cs[cs.index('static object AddFaceDecal'):cs.index('public static string Run')]
+        self.assertLess(block.index('ext.DeleteDecal('),block.index('PutDecal(d,face,r,place,true,out laid)'))
+        self.assertIn('Decal direction readback mismatch',block)
+        self.assertIn('corrected_by_tool=turned',block)
+        # 数值由 test_decal_placement.py 检查；这里保证这些函数确实被使用
+        self.assertIn('turned=place!=null&&flipped;',block)
+        self.assertIn('if(turned){',block)
+        self.assertIn('if(place!=null&&!DecalPlacement.Laid(',block)
+        self.assertIn('material.RotationAngle=DecalPlacement.AppliedAngle(angle,flip);material.WidthMirror=DecalPlacement.AppliedMirror(r.mirror_width,flip);',cs)
     def test_face_colour_requires_point_and_unit_rgb(self):
         base=dict(expected_document_path='C:/part.SLDPRT',feature_name='Fillet1',point_mm=[0,1,2])
         self.assertEqual(FaceColorInput(**base,color=[0,.5,1]).color,(0,.5,1))
