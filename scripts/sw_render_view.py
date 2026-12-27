@@ -58,20 +58,20 @@ def _validate(output_path, width, height, zoom_box_mm, background_rgb, display_m
 
 
 def single_colour(path):
-    """@brief 整张图片只有一种颜色时返回该 RGB；否则或无法读取图片时返回 None。"""
+    """@brief 整张图片只有一种颜色时返回该 RGB，多种颜色时返回空元组，无法读取图片时返回 None。"""
     try:
         from PIL import Image
         with Image.open(path) as image:
             colours = image.convert("RGB").getcolors(maxcolors=1)
     except Exception:  # noqa: BLE001 - 检查失败不能影响已保存的图片
         return None
-    return tuple(colours[0][1]) if colours else None
+    return tuple(colours[0][1]) if colours else ()
 
 
 def plain_picture_warning(colour, background_rgb):
-    """@brief 单色图片的说明：与背景同色为空画面，否则是一个均匀着色的面占满了画面。返回 (blank, 说明)。"""
-    if colour is None:
-        return False, None
+    """@brief 单色图片的说明：与背景同色为空画面，否则是一个均匀着色的面占满了画面。返回 (blank, 说明)；图片未能检查时 blank 为 None。"""
+    if not colour:
+        return (None if colour is None else False), None
     if all(abs(a - b) <= 3 for a, b in zip(colour, background_rgb)):
         return True, ("the picture is empty, only the background is in it: check zoom_box_mm, hidden or suppressed components "
                       "and missing component files (solidworks_open_document lists them)")

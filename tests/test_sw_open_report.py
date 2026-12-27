@@ -37,7 +37,7 @@ class Assembly:
 
 @pytest.fixture(autouse=True)
 def forget():
-    sw_open_report._lost_at_load.clear()
+    sw_open_report._loaded.clear()
 
 
 def ask(assembly, load, *files, **kwargs):
@@ -64,14 +64,32 @@ def test_a_deliberately_suppressed_component_with_an_outdated_path_is_no_loss():
 
 
 def test_an_open_assembly_does_not_pick_up_files_added_later():
-    bolt = Component("bolt-1", r"C:\w\bolt.SLDPRT", 0)
+    plate, bolt_file = r"C:\w\plate.SLDPRT", r"C:\w\bolt.SLDPRT"
+    bolt = Component("bolt-1", bolt_file, 0)
     assembly = Assembly(Component("plate-1"), bolt, Component("spare-1", state=0))
-    ask(assembly, LOST, r"C:\w\plate.SLDPRT")
-    fields, notes = ask(assembly, REUSED, r"C:\w\plate.SLDPRT", r"C:\w\bolt.SLDPRT")  # the file is back, the document is the same
-    assert fields["already_open"] is True and fields["components"]["not_loaded"] == ["bolt-1"]
+    first = ask(assembly, LOST, plate)
+    fields, notes = ask(assembly, REUSED, plate)  # nothing has changed: the same answer, not a clean one
+    assert fields.pop("already_open") is True and (fields, notes) == first and fields["components"]["missing_files"] == 1
+    fields, notes = ask(assembly, REUSED, plate, bolt_file)  # the file is back, the document is the same
+    assert (fields["components"]["missing_files"], fields["components"]["not_loaded"]) == (0, ["bolt-1"])
     assert len(notes) == 1 and "was not reloaded" in notes[0] and "save your own changes" in notes[0]
     bolt.state = 2  # closed and opened again
-    assert ask(assembly, CLEAN)[1] == [] and ask(assembly, REUSED)[1] == []
+    assert ask(assembly, CLEAN, plate, bolt_file)[1] == []
+    bolt.state = 0  # now suppressed on purpose: the old loss must be forgotten
+    assert ask(assembly, REUSED, plate, bolt_file)[1] == []
+
+
+def test_an_assembly_loaded_by_something_else_is_not_called_clean():
+    """A subassembly of an open assembly, a copy made by Save As, a restarted server: nobody saw the load code."""
+    ask(Assembly(Component("bolt-1", r"C:\w\bolt.SLDPRT", 0)), LOST)
+    sub = Assembly(Component("plate-1"), Component("bolt-1", r"C:\w\bolt.SLDPRT", 0))
+    for path, process in ((r"C:\w\sub.SLDASM", None), (TOP, 77)):
+        fields, notes = report_open(sub, path, 2, REUSED, process, exists=lambda _p: False)
+        assert fields["components"]["missing_files"] is None
+        assert fields["components"]["suppressed_without_file"] == [{"name": "bolt-1", "path": r"C:\w\bolt.SLDPRT"}]
+        assert len(notes) == 1 and "unknown" in notes[0] and "on purpose" in notes[0]
+    fields, notes = report_open(sub, r"C:\w\sub.SLDASM", 2, REUSED, exists=lambda _p: True)
+    assert fields["components"] == {"components": 2, "suppressed": 1, "missing_files": None} and notes == []
 
 
 def test_only_suppressed_state_counts_as_suppressed():
@@ -85,6 +103,8 @@ def test_a_check_cut_by_the_time_limit_says_so():
     fields, notes = ask(lost, LOST, clock=lambda: next(ticks))
     assert (fields["components"]["components_checked"], fields["components"]["missing_files"]) == (2, 2)
     assert "only 2 of 9 components were checked" in notes[1]
+    fields, notes = ask(lost, REUSED)  # enough time now: the rest is found too
+    assert fields["components"]["missing_files"] == 9 and len(notes) == 1
     ticks = iter([0.0, 1.0, 99.0])
     fields, notes = ask(lost, CLEAN, clock=lambda: next(ticks))  # nothing was lost: a large assembly is no reason to warn
     assert fields["components"]["components_checked"] == 2 and notes == []
@@ -105,6 +125,8 @@ def test_load_codes_of_parts_and_drawings():
     assert report_open(object(), "", 3, {"warnings": 1048576})[1] == ["SOLIDWORKS reports missing external references"]
     fields, notes = report_open(object(), r"C:\w\d.SLDDRW", 3, LOST)
     assert notes == [f"SOLIDWORKS opened the document but reported: {fields['load_errors']['names']}"]
+    repeated = report_open(object(), r"c:\W\d.slddrw", 3, REUSED)  # still the same unhealthy load
+    assert repeated == ({"already_open": True, **fields}, notes)
 
 
 def test_a_loss_the_component_list_does_not_explain_is_still_reported():

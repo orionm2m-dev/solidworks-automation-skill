@@ -73,4 +73,4 @@ def test_empty_picture_is_told_from_a_drawn_one_and_from_one_filled_by_a_face(tm
     assert results["empty"][0] is True and "missing component files" in results["empty"][1]
     assert results["drawn"] == (False, None)
     assert results["face"][0] is False and "[200, 205, 230]" in results["face"][1] and "zoom_box_mm" in results["face"][1]
-    assert single_colour(tmp_path / "absent.png") is None
+    assert plain_picture_warning(single_colour(tmp_path / "absent.png"), white) == (None, None)  # not checked is not "not empty"
