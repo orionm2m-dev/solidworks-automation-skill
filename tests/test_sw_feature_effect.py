@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from scripts import sw_feature_effect, sw_revolve
+from scripts import sw_feature_effect, sw_part, sw_revolve
 from scripts.sw_feature_effect import feature_effect, solid_state
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "mcp-server"))
@@ -51,14 +51,15 @@ def members(monkeypatch):
     monkeypatch.setattr(sw_feature_effect, "get_com_member", _member)
 
 
-# Числа — замеры на SolidWorks 2026: до, после, граней у элемента, вливается ли в тела, ожидаемые поля.
+# До, после, граней у элемента, вливается ли в тела, ожидаемые поля. Числа — замеры на SolidWorks 2026, кроме двух
+# придуманных случаев в конце: они проверяют само сравнение.
 CASES = {
     "внутри тела": ([("A", 3, 50265.482)], [("B", 3, 50265.482)], 0, True, {"material_changed": False}),
     "свои имена тел, внутри": ([("X", 3, 6283.185), ("Y", 3, 6283.185)], [("X", 3, 6283.185), ("Y", 3, 6283.185)], 0, True,
                                {"material_changed": False}),
     "часть снаружи": ([("A", 3, 50265.482)], [("B", 8, 53799.774)], 5, True, {}),
     "тот же контур, выше": ([("A", 3, 25132.741)], [("B", 3, 37699.112)], 2, True, {}),
-    "отверстие заполнено вровень": ([("A", 4, 23561.945)], [("B", 3, 25132.741)], 0, True, {}),
+    "отверстие заполнено вровень": ([("A", 4, 23561.945)], [("B", 3, 25132.741)], 2, True, {}),
     "первое тело": ([], [("A", 3, 50265.482)], 3, True, {"solid_bodies": {"before": 0, "after": 1}}),
     "не касается": ([("A", 3, 25132.741)], [("B", 3, 785.398), ("A", 3, 25132.741)], 3, True,
                     {"solid_bodies": {"before": 1, "after": 2}}),
@@ -75,7 +76,8 @@ CASES = {
                           {"solid_bodies": {"before": 2, "after": 1}}),
     "вырез разделил тело": ([("A", 6, 12000.0)], [("C2", 6, 3918.116), ("C1", 6, 3918.116)], 2, False,
                             {"solid_bodies": {"before": 1, "after": 2}}),
-    "вырез ничего не снял": ([("A", 6, 12000.0)], [("A", 6, 12000.0)], 0, False, {"material_changed": False}),
+    "придумано: граней у элемента нет, но грань тела исчезла": ([("A", 4, 23561.945)], [("B", 3, 23561.945)], 0, True, {}),
+    "придумано: вырез без граней ничего не снял": ([("A", 6, 12000.0)], [("A", 6, 12000.0)], 0, False, {"material_changed": False}),
 }
 
 
@@ -151,11 +153,13 @@ def _run(monkeypatch, tool, params, before, after, faces, draw=lambda *_a: None)
                         "sketch": fake_sketch, "sketch_profile": draw, "sketch_circle": lambda *_a: None,
                         "get_com_member": _member, "_model_summary": lambda _model: {}, "_sketch_mismatch": lambda *_a: None,
                         "set_feature_appearance": lambda *_a: True,
+                        "extrude_cut_midplane": lambda model, *_a: model.FeatureManager.FeatureCut4(),
                         "extrude_midplane": lambda model, *_a: model.FeatureManager.FeatureExtrusion3(),
                         "revolve_boss": lambda model, *_a: model.FeatureManager.FeatureRevolve2(),
                         "extrude_boss": lambda model, *_a, **_k: model.FeatureManager.FeatureExtrusion3()}.items():
         monkeypatch.setattr(server, name, value)
     monkeypatch.setattr(sw_revolve, "_ensure_sketch_selected", lambda _model, ref: None)
+    monkeypatch.setattr(sw_part, "extrude_cut_either_direction", lambda model, *_a, **_k: (model.FeatureManager.FeatureCut4(), False))
     return json.loads(tool(params))
 
 
@@ -183,6 +187,13 @@ def test_tool_warns_when_the_part_did_not_change(monkeypatch, name):
 def test_tool_names_the_joined_bodies(monkeypatch, name):
     result = _run(monkeypatch, *_tool(name), [("A", 3, 6283.185), ("B", 3, 6283.185)], [("C", 9, 13000.0)], 4)
     assert result["status"] == "ok" and result["merged_bodies"] == ["A", "B"] and "warnings" not in result
+
+
+@pytest.mark.parametrize("name", ["revolve", "extrude"])
+def test_cut_that_deletes_one_body_and_trims_another_joins_nothing(monkeypatch, name):
+    tool, params = _tool(name)
+    result = _run(monkeypatch, tool, params.model_copy(update={"cut": True}), [("A", 3, 6283.185), ("B", 3, 6283.185)], [("C", 4, 6000.0)], 1)
+    assert result["status"] == "ok" and result["solid_bodies"] == {"before": 2, "after": 1} and "merged_bodies" not in result
 
 
 @pytest.mark.parametrize("name", ["revolve", "extrude"])
