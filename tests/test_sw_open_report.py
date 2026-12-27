@@ -51,7 +51,7 @@ def test_lost_files_are_named_once_with_what_to_do():
         {"name": "sub-1/bolt-1", "path": r"C:\w\bolt.SLDPRT"}, {"name": "sub-1/bolt-2", "path": r"c:\W\BOLT.sldprt"}]}
     assert fields["load_errors"]["code"] == 2 and "already_open" not in fields and len(notes) == 1
     assert notes[0].startswith("2 of 3 components were not loaded") and "sub-1/bolt-1, sub-1/bolt-2" in notes[0]
-    assert "close the assembly" in notes[0] and "open it again" in notes[0]
+    assert "discard_unsaved_changes=true" in notes[0] and "open it again" in notes[0]  # a plain close is refused: marked as changed
 
 
 def test_a_deliberately_suppressed_component_with_an_outdated_path_is_no_loss():
@@ -69,7 +69,7 @@ def test_an_open_assembly_does_not_pick_up_files_added_later():
     ask(assembly, LOST, r"C:\w\plate.SLDPRT")
     fields, notes = ask(assembly, REUSED, r"C:\w\plate.SLDPRT", r"C:\w\bolt.SLDPRT")  # the file is back, the document is the same
     assert fields["already_open"] is True and fields["components"]["not_loaded"] == ["bolt-1"]
-    assert len(notes) == 1 and "was not reloaded" in notes[0] and "close the assembly" in notes[0]
+    assert len(notes) == 1 and "was not reloaded" in notes[0] and "save your own changes" in notes[0]
     bolt.state = 2  # closed and opened again
     assert ask(assembly, CLEAN)[1] == [] and ask(assembly, REUSED)[1] == []
 
