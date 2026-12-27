@@ -8,7 +8,7 @@ try:
 except ImportError:
     from sw_part import _ensure_sketch_selected, profile_arc_center
 
-AXIS_SNAP_M = 2e-6  # 比坐标取三位小数（轮廓点与轴点各 0.0005 mm）的误差略大
+AXIS_SNAP_M = 2e-6  # 比坐标取三位小数（轮廓点与轴点各 0.0005 mm）的误差略大；轴点相距远小于轮廓长度时误差会被放大
 
 
 def arc_points(x1, y1, x2, y2, bulge, samples=16):
@@ -56,28 +56,42 @@ def axis_segment(axis, vertices, axis_points=None, margin=0.005):
 
 def snap_to_axis(vertices, p1, p2, tolerance=AXIS_SNAP_M):
     """
-    @brief 把离旋转轴不超过 tolerance 的轮廓顶点精确移到轴上，圆弧的 bulge 不变。
-        坐标取三四位小数时，斜轴上的顶点会偏离轴线：偏到另一侧则旋转失败，偏在同侧则留下看不见的微孔。
+    @brief 轮廓中沿旋转轴的直线边：两端离轴不超过 tolerance 时精确移到轴上，圆弧的 bulge 不变。
+        坐标取三四位小数时，斜轴上的边会偏离轴线：偏到另一侧则旋转失败，偏在同侧则留下看不见的微孔。
+        SOLIDWORKS 2026 实测：只以一个点碰到轴的轮廓、以及在轴上折返的轮廓都无法旋转，因此
+        单独靠近轴的顶点、尖端之前的采样点保持原样；沿轴折返的几段边中只移动最长的一段。
     @return (vertices, moved)，moved 为 [(顶点序号, 移动距离)]，只含移动超过 1 nm 的顶点。
-    @raise ValueError 相邻两个顶点移到轴上后重合。
     """
     (x1, y1), (x2, y2) = p1, p2
     length = math.hypot(x2 - x1, y2 - y1)
     ux, uy = (x2 - x1) / length, (y2 - y1) / length
-    result, moved = [], []
-    for index, (x, y, bulge) in enumerate(vertices):
-        distance = abs(ux * (y - y1) - uy * (x - x1))
-        if distance <= tolerance:
-            along = (x - x1) * ux + (y - y1) * uy
-            x, y = x1 + along * ux, y1 + along * uy
-            if distance > 1e-9:
-                moved.append((index, distance))
-        result.append((x, y, bulge))
-    for index, (x, y, _bulge) in enumerate(result):
-        nx, ny, _next = result[(index + 1) % len(result)]
-        if moved and math.hypot(nx - x, ny - y) < 1e-6:
-            raise ValueError(f"profile_points_mm[{index}] and the next vertex are the same point of the revolve axis; remove one of them")
-    return result, moved
+    count = len(vertices)
+    along = [(x - x1) * ux + (y - y1) * uy for x, y, _bulge in vertices]
+    away = [abs(ux * (y - y1) - uy * (x - x1)) for x, y, _bulge in vertices]
+
+    def direction(index):
+        """@brief 第 index 条边沿轴的方向 ±1；不在轴上、是圆弧或短于 1 µm 时为 0。"""
+        following = (index + 1) % count
+        step = along[following] - along[index]
+        if vertices[index][2] or max(away[index], away[following]) > tolerance or abs(step) < 1e-6:
+            return 0
+        return 1 if step > 0 else -1
+
+    directions = [direction(index) for index in range(count)]
+    chains = []
+    for index in range(count):
+        if directions[index] and directions[index - 1] != directions[index]:
+            chain = [index]
+            while directions[chain[-1]] == directions[index]:
+                chain.append((chain[-1] + 1) % count)
+            chains.append(chain)
+    on_axis = set()
+    for chain in sorted(chains, key=lambda item: -abs(along[item[-1]] - along[item[0]])):
+        if on_axis.isdisjoint(chain):
+            on_axis.update(chain)
+    result = [(x1 + along[index] * ux, y1 + along[index] * uy, bulge) if index in on_axis else (x, y, bulge)
+              for index, (x, y, bulge) in enumerate(vertices)]
+    return result, [(index, away[index]) for index in sorted(on_axis) if away[index] > 1e-9]
 
 
 def check_profile_side(vertices, p1, p2, tolerance=1e-7):

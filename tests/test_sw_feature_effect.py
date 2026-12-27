@@ -66,6 +66,11 @@ CASES = {
                                  {"solid_bodies": {"before": 3, "after": 1}, "merged_bodies": ["A", "B", "C"]}),
     "третье тело не задето": ([("A", 3, 6283.185), ("B", 3, 6283.185), ("C", 3, 6283.185)], [("D", 9, 13000.0), ("C", 3, 6283.185)],
                               5, True, {"solid_bodies": {"before": 3, "after": 2}, "merged_bodies": ["A", "B"]}),
+    "мост и отдельное тело": ([("A", 3, 3141.593), ("B", 3, 3141.593)], [("C[2]", 4, 1225.221), ("C[1]", 10, 7508.406)], 8, True, {}),
+    "мост и касание третьего": ([("A", 3, 3141.593), ("B", 3, 3141.593), ("C", 3, 3141.593)],
+                                [("D[2]", 7, 3754.203), ("D[1]", 10, 7508.406)], 9, True, {"solid_bodies": {"before": 3, "after": 2}}),
+    "вырез удалил одно тело и задел другое": ([("A", 3, 6283.185), ("B", 3, 6283.185)], [("C", 4, 6000.0)], 1, False,
+                                              {"solid_bodies": {"before": 2, "after": 1}}),
     "вырез удалил тело": ([("A", 3, 6283.185), ("B", 3, 6283.185)], [("A", 3, 6283.185)], 0, False,
                           {"solid_bodies": {"before": 2, "after": 1}}),
     "вырез разделил тело": ([("A", 6, 12000.0)], [("C2", 6, 3918.116), ("C1", 6, 3918.116)], 2, False,
@@ -81,7 +86,7 @@ def test_effect_follows_measured_cases(case):
     fields, note = feature_effect(Model(*(Body(*b) for b in after)), Feature(faces), state, joins)
     assert fields == expected
     assert bool(note) == ("material_changed" in expected)
-    assert not note or ("merge=false" in note) == joins
+    assert not note or ("inside existing material" in note) == joins
 
 
 def test_small_real_change_without_own_faces_is_not_called_unchanged():
@@ -100,6 +105,19 @@ def test_unreadable_bodies_give_no_verdict():
     assert feature_effect(Broken(), Feature(0), {"names": ["A"], "size": (3, 1e-9)}) == ({}, None)
 
 
+class Named(Feature):
+    """Тело с автоматическим именем переименовывается вслед за элементом."""
+
+    def __init__(self, faces, bodies):
+        super().__init__(faces)
+        self.bodies = [body for body in bodies if body.Name == "C"]
+
+    def __setattr__(self, key, value):
+        for body in getattr(self, "bodies", []) if key == "Name" else []:
+            body.Name = value
+        super().__setattr__(key, value)
+
+
 class Manager:
     """Элемент строится: список тел модели меняется на заданный."""
 
@@ -108,7 +126,7 @@ class Manager:
 
     def _build(self, *_args):
         self.model.bodies = [Body(*b) for b in self.after]
-        return Feature(self.faces)
+        return Named(self.faces, self.model.bodies)
 
     FeatureRevolve2 = FeatureExtrusion3 = FeatureCut4 = _build
 
@@ -133,6 +151,7 @@ def _run(monkeypatch, tool, params, before, after, faces, draw=lambda *_a: None)
                         "sketch": fake_sketch, "sketch_profile": draw, "sketch_circle": lambda *_a: None,
                         "get_com_member": _member, "_model_summary": lambda _model: {}, "_sketch_mismatch": lambda *_a: None,
                         "set_feature_appearance": lambda *_a: True,
+                        "extrude_midplane": lambda model, *_a: model.FeatureManager.FeatureExtrusion3(),
                         "revolve_boss": lambda model, *_a: model.FeatureManager.FeatureRevolve2(),
                         "extrude_boss": lambda model, *_a, **_k: model.FeatureManager.FeatureExtrusion3()}.items():
         monkeypatch.setattr(server, name, value)
@@ -164,6 +183,22 @@ def test_tool_warns_when_the_part_did_not_change(monkeypatch, name):
 def test_tool_names_the_joined_bodies(monkeypatch, name):
     result = _run(monkeypatch, *_tool(name), [("A", 3, 6283.185), ("B", 3, 6283.185)], [("C", 9, 13000.0)], 4)
     assert result["status"] == "ok" and result["merged_bodies"] == ["A", "B"] and "warnings" not in result
+
+
+@pytest.mark.parametrize("name", ["revolve", "extrude"])
+def test_joined_body_named_as_the_feature_is_not_lost(monkeypatch, name):
+    tool, params = _tool(name)
+    result = _run(monkeypatch, tool, params.model_copy(update={"feature_name": "A"}),
+                  [("A", 3, 6283.185), ("B", 3, 6283.185)], [("C", 9, 13000.0)], 4)
+    assert result["feature_name"] == "A" and result["merged_bodies"] == ["A", "B"]
+
+
+@pytest.mark.parametrize(("name", "extra", "advised"), [
+    ("revolve", {}, True), ("extrude", {}, True), ("extrude", {"midplane": True}, False), ("existing sketch", {}, False)])
+def test_separate_body_is_advised_only_where_the_tool_takes_it(monkeypatch, name, extra, advised):
+    tool, params = _tool(name)
+    result = _run(monkeypatch, tool, params.model_copy(update=extra), [("A", 3, 100.0)], [("B", 3, 100.0)], 0)
+    assert ("merge=false" in result["warnings"][0]) == advised
 
 
 def test_revolve_tool_reports_points_moved_to_the_axis(monkeypatch):
