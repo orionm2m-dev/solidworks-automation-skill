@@ -1047,6 +1047,24 @@ def extrude_midplane(model, sketch_name, total_depth):
     )
 
 
+def _axis_line(model, sketch_name):
+    """@brief 草图中作旋转轴的直线：唯一的中心线，否则唯一的直线；找不到或有多条时 ValueError。"""
+    for name in _get_sketch_name_candidates(sketch_name):
+        feature = get_com_member(model, "FeatureByName", name)
+        if feature is not None and get_com_member(feature, "GetTypeName2") == "ProfileFeature":
+            sketch = get_com_member(feature, "GetSpecificFeature2")
+            break
+    else:
+        raise ValueError(f"Axis sketch not found: {sketch_name}")
+    lines = [segment for segment in get_com_member(sketch, "GetSketchSegments") or () if int(get_com_member(segment, "GetType")) == 0]
+    centerlines = [segment for segment in lines if bool(get_com_member(segment, "ConstructionGeometry"))]
+    for candidates in (centerlines, lines):
+        if len(candidates) == 1:
+            return candidates[0]
+    raise ValueError(f"Axis sketch {sketch_name} must hold exactly one centerline, or exactly one line; "
+                     f"it has {len(centerlines)} centerlines and {len(lines) - len(centerlines)} other lines")
+
+
 def revolve_boss(model, sketch_name, angle_rad, axis_sketch_name=None):
     """
     旋转凸台
@@ -1054,9 +1072,18 @@ def revolve_boss(model, sketch_name, angle_rad, axis_sketch_name=None):
     参数:
         sketch_name: 轮廓草图名称
         angle_rad: 旋转角度（弧度），2*pi 表示 360 度
-        axis_sketch_name: 旋转轴草图名称（None 则需预先选择轴线）
+        axis_sketch_name: 含旋转轴的草图名称；None 则使用轮廓草图内唯一的中心线
     """
-    _ensure_sketch_selected(model, sketch_name)
+    axis = _axis_line(model, axis_sketch_name) if axis_sketch_name else None
+    selected = _ensure_sketch_selected(model, sketch_name)
+    if axis is not None:
+        # SOLIDWORKS 2026 实测：轴须先选（Mark 16），再追加轮廓（Mark 0）；次序相反时返回 None。
+        profile = get_com_member(model, "FeatureByName", selected)
+        data = get_com_member(model.SelectionManager, "CreateSelectData")
+        data.Mark = 16
+        if (profile is None or not get_com_member(axis, "Select4", False, data)
+                or not get_com_member(profile, "Select2", True, 0)):
+            raise ValueError(f"Could not select profile {sketch_name} together with the axis from {axis_sketch_name}")
     return model.FeatureManager.FeatureRevolve2(
         True, True, False,
         False, False, False,
