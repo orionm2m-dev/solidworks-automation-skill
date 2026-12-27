@@ -4712,6 +4712,17 @@ def _feature_face_boxes(feature) -> Tuple[list, list]:
     return faces, [box for box in boxes if len(box) == 6]
 
 
+def _report_effect(result, model, feature, before, joins=True) -> bool:
+    """Add what the feature did to the solid bodies; True when the part did not change (status becomes warn)."""
+    from scripts.sw_feature_effect import feature_effect
+    fields, note = feature_effect(model, feature, before, joins)
+    result.update(fields)
+    if note:
+        result["status"] = "warn"
+        result["warnings"] = [note]
+    return bool(note)
+
+
 def _box_mm(box) -> Optional[list]:
     """米制包围盒换成毫米；None 原样返回。"""
     return None if box is None else [round(value * 1000.0, 6) for value in box]
@@ -7388,9 +7399,12 @@ def solidworks_sketch_and_extrude(params: SolidWorksSketchOnPlaneInput) -> str:
 
     This is the main modeling entry point: one call creates a sketch and the feature built
     from it, so the sketch object reference is never lost between calls.
+    status "warn" with material_changed=false means the feature exists but the part did not change (the boss lies inside
+    existing material). A merging boss joins every body it touches: merged_bodies names them, merge=false avoids it.
     """
 
     def op():
+        from scripts.sw_feature_effect import solid_state
         sw, model = _active_part_required(params)
 
         if params.shape == "circle" and params.radius_mm is None:
@@ -7408,6 +7422,7 @@ def solidworks_sketch_and_extrude(params: SolidWorksSketchOnPlaneInput) -> str:
         if params.shape == "profile":
             profile = _profile_vertices_m(params.profile_points_mm)
 
+        before = solid_state(model)
         with sketch(model, params.plane_name) as sketch_ref, _exact_sketch_entry(model):
             if params.shape == "circle":
                 sketch_circle(model, mm(params.center_x_mm), mm(params.center_y_mm), mm(params.radius_mm))
@@ -7484,6 +7499,8 @@ def solidworks_sketch_and_extrude(params: SolidWorksSketchOnPlaneInput) -> str:
         if params.color:
             result["color"] = params.color
             result["appearance_ok"] = bool(set_feature_appearance(feature, params.color))
+        if _report_effect(result, model, feature, before, joins=params.merge and not params.cut):
+            return result
         if params.start_offset_mm or not params.merge or params.color:
             result["feature_box_mm"] = _feature_box_mm(feature)
         return result
@@ -7544,10 +7561,12 @@ def solidworks_sketch_and_revolve(params: SolidWorksSketchAndRevolveInput) -> st
     so faces merged with earlier geometry do not widen it; body_box_mm is the box of the body holding the feature.
     Below 360 degrees direction_check tells whether those faces lie on the side the rule predicts.
     Profile points within 0.002 mm of the axis are moved exactly onto it (moved_to_axis lists them): rounded coordinates
-    would otherwise leave a hairline hole or make the revolve fail.
+    would otherwise leave a hairline hole or make the revolve fail. status "warn" with material_changed=false means the
+    feature exists but the part did not change; merged_bodies names the bodies a boss joined into one.
     """
 
     def op():
+        from scripts.sw_feature_effect import solid_state
         from scripts.sw_revolve import (axis_segment, check_profile_side, revolve_feature, revolve_feature_box, snap_to_axis,
                                         sweep_box)
         sw, model = _active_part_required(params)
@@ -7558,6 +7577,7 @@ def solidworks_sketch_and_revolve(params: SolidWorksSketchAndRevolveInput) -> st
             p1, p2 = p2, p1
         profile, moved = snap_to_axis(profile, p1, p2)
         check_profile_side(profile, p1, p2)
+        before = solid_state(model)
         with sketch(model, params.plane_name) as sketch_ref, _exact_sketch_entry(model):
             sketch_profile(model, profile)
             centerline = model.SketchManager.CreateCenterLine(p1[0], p1[1], 0.0, p2[0], p2[1], 0.0)
@@ -7597,6 +7617,8 @@ def solidworks_sketch_and_revolve(params: SolidWorksSketchAndRevolveInput) -> st
         if params.color:
             result["color"] = params.color
             result["appearance_ok"] = bool(set_feature_appearance(feature, params.color))
+        if _report_effect(result, model, feature, before, joins=params.merge and not params.cut):
+            return result
         faces, face_boxes = _feature_face_boxes(feature)
         expected = opposite = None
         if frame is not None:
@@ -7623,10 +7645,15 @@ def solidworks_sketch_and_revolve(params: SolidWorksSketchAndRevolveInput) -> st
     annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
 )
 def solidworks_revolve(params: SolidWorksRevolveInput) -> str:
-    """Revolve a sketch profile about an axis to create a solid of revolution."""
+    """Revolve a sketch profile about an axis to create a solid of revolution.
+
+    status "warn" with material_changed=false means the feature exists but the part did not change (the new volume lies
+    inside existing material); merged_bodies names the bodies the revolve joined into one."""
 
     def op():
+        from scripts.sw_feature_effect import solid_state
         sw, model = _active_part_required(params)
+        before = solid_state(model)
         feature = revolve_boss(model, params.sketch_name, math.radians(params.angle_deg),
                                params.axis_sketch_name)
         if feature is None:
@@ -7638,13 +7665,15 @@ def solidworks_revolve(params: SolidWorksRevolveInput) -> str:
                     "provide axis_sketch_name or pre-select a centerline/edge."
                 ),
             }
-        return {
+        result = {
             "status": "ok",
             "feature_created": True,
             "feature_name": get_com_member(feature, "Name"),
             "angle_deg": params.angle_deg,
             "document": _model_summary(model),
         }
+        _report_effect(result, model, feature, before)
+        return result
 
     return _run_locked(op, params.response_format)
 

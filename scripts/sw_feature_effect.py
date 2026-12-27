@@ -1,0 +1,67 @@
+"""特征建立之后零件是否真的变了：对比前后实体的数量、面数与体积。
+
+SOLIDWORKS 2026 实测：
+- 合并的凸台（拉伸、旋转）若完全落在已有材料之内，仍返回特征，不报错，但它没有任何面，实体的面数与体积不变；
+- 没有面并不等于没有变化：切掉整个实体的切除同样没有面，但实体数量减少，因此必须同时比较实体；
+- 合并的凸台会把它碰到的所有实体并成一个，新实体以该特征命名，原来的实体名称消失。
+"""
+try:
+    from .sw_connect import get_com_member
+except ImportError:
+    from sw_connect import get_com_member
+
+SW_SOLID_BODY = 0
+SAME_VOLUME = 1e-6  # 体积的相对差；只在特征没有面、实体数与面数都相同时才用来判断
+
+
+def _names(model):
+    return [str(get_com_member(body, "Name")) for body in list(get_com_member(model, "GetBodies2", SW_SOLID_BODY, False) or [])]
+
+
+def _size(model):
+    """@brief 全部实体的 (面数, 体积 m³)。"""
+    faces, volume = 0, 0.0
+    for body in list(get_com_member(model, "GetBodies2", SW_SOLID_BODY, False) or []):
+        faces += int(get_com_member(body, "GetFaceCount"))
+        volume += float(list(get_com_member(body, "GetMassProperties", 1.0))[3])
+    return faces, volume
+
+
+def solid_state(model):
+    """@brief 建立特征之前的实体状态；读不到时返回 None，此后不作任何判断。"""
+    try:
+        return {"names": _names(model), "size": _size(model)}
+    except Exception:
+        return None
+
+
+def feature_effect(model, feature, before, joins=True):
+    """
+    @brief 特征建立之后的结果字段与提示。
+    @param before 建立特征之前的 solid_state。
+    @param joins True 表示会与已有实体合并的凸台；切除与独立实体为 False。
+    @return (fields, note)：fields 只含有变化的内容——solid_bodies（实体数变化）、merged_bodies（被并成一个的实体）、
+        material_changed=False（零件未变）；note 为零件未变时的提示，否则为 None。
+    """
+    if before is None:
+        return {}, None
+    fields = {}
+    try:
+        names = _names(model)
+        if len(names) != len(before["names"]):
+            fields["solid_bodies"] = {"before": len(before["names"]), "after": len(names)}
+            if joins and len(names) < len(before["names"]):
+                fields["merged_bodies"] = [name for name in before["names"] if name not in names]
+            return fields, None
+        if list(get_com_member(feature, "GetFaces") or []):
+            return fields, None
+        faces, volume = _size(model)
+    except Exception:
+        return fields, None
+    if faces != before["size"][0] or abs(volume - before["size"][1]) > SAME_VOLUME * max(volume, before["size"][1]):
+        return fields, None
+    fields["material_changed"] = False
+    if joins:
+        return fields, ("the feature is in the tree but the part is unchanged: its volume lies entirely inside existing material; "
+                        "check the plane, the profile position and the direction, or use merge=false for a separate body")
+    return fields, "the feature is in the tree but the part is unchanged: check the plane, the profile position and the direction"
