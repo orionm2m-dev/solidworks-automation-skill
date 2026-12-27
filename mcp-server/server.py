@@ -120,6 +120,7 @@ def _load_automation_modules() -> None:
         "new_document": connect.new_document,
         "open_document": connect.open_document,
         "save_document": connect.save_document,
+        "close_document": connect.close_document,
         "close_all_documents": connect.close_all_documents,
         "close_all_documents_scoped": connect.close_all_documents_scoped,
         "close_documents_by_paths": connect.close_documents_by_paths,
@@ -3952,15 +3953,16 @@ class SolidWorksSaveDocumentInput(ActiveDocumentInput):
 class SolidWorksCloseDocumentsInput(ActiveDocumentInput):
     """Input for closing SolidWorks documents."""
 
-    close_all: bool = Field(default=False, description="Close all documents when true; otherwise close active document.")
+    close_all: bool = Field(default=False,
+        description="Close all documents when true; otherwise close active document. Without allowed_document_roots and discard_unsaved_changes the changed documents stay open and are listed (status incomplete, still_open).")
     save_changes: bool = Field(default=False,
-        description="Save the documents with unsaved changes to their files before closing them; if one cannot be saved nothing is closed. Without it close_all leaves changed documents open (status incomplete, still_open), and closing the active document drops its changes (discarded_unsaved_changes in the result). Never-saved documents are refused.")
+        description="Save before closing: the active document, the listed paths, or with close_all everything under allowed_document_roots (required then). If one cannot be saved nothing is closed. Hidden referenced documents are written only when they are listed or under the roots; the close is refused if they have unsaved changes and would be unloaded. A never-saved active document is refused. Without it closing the active document drops its changes, a never-saved document is lost entirely (discarded_unsaved_changes in the result). Not together with discard_unsaved_changes.")
     allowed_document_roots: Optional[list[str]] = Field(default=None, min_length=1, max_length=20,
         description="With close_all: every open document (including hidden referenced documents) must be saved, unchanged and located under one of these absolute directories, otherwise nothing is closed (save_changes or discard_unsaved_changes allow changed ones). Replaces the single-document guard for close_all.")
     discard_unsaved_changes: bool = Field(default=False,
         description="With close_all or paths: also close documents that carry unsaved changes, discarding them (for example version-conversion flags on hidden referenced documents). Never-saved documents are still refused.")
     paths: Optional[list[str]] = Field(default=None, min_length=1, max_length=200,
-        description="Close exactly these open documents (absolute paths) and nothing else; refused before closing anything if one is not open or has unsaved changes without save_changes or discard_unsaved_changes. Not combined with close_all or a single-document guard.")
+        description="Close exactly these open documents (absolute paths) and nothing else; refused before closing anything if one is not open, or if it or a hidden document unloaded with it has unsaved changes, unless save_changes (listed documents only) or discard_unsaved_changes is set. Not combined with close_all or a single-document guard.")
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
 
 
@@ -7401,7 +7403,8 @@ def solidworks_sketch_and_extrude(params: SolidWorksSketchOnPlaneInput) -> str:
     This is the main modeling entry point: one call creates a sketch and the feature built
     from it, so the sketch object reference is never lost between calls.
     status "warn" with material_changed=false means the feature exists but the part did not change (the boss lies inside
-    existing material). A merging boss joins every body it touches into one: merged_bodies names them, merge=false avoids it.
+    existing material). A merging boss joins every body it touches: merged_bodies names them when they became one new body,
+    merge=false avoids it.
     """
 
     def op():
@@ -7558,15 +7561,17 @@ class SolidWorksSketchAndRevolveInput(ActiveDocumentInput):
 def solidworks_sketch_and_revolve(params: SolidWorksSketchAndRevolveInput) -> str:
     """Draw a closed line/arc profile and a centerline on a plane and revolve the profile about it (boss or cut).
 
-    The profile is checked before drawing: it must lie on one side of the axis (touching the axis is allowed).
+    The profile is checked before drawing: it must lie on one side of the axis; it may have straight edges
+    on the axis, but SOLIDWORKS does not revolve a profile that only touches the axis at a single point.
     Below 360 degrees the profile turns by the right-hand rule about the centerline taken from its start to its
     end (axis_mm[0] -> axis_mm[1] in the result); reverse_direction=True draws the centerline the other way round.
     feature_box_mm is the box of the faces this feature created, each limited to the solid swept by the profile,
     so faces merged with earlier geometry do not widen it; body_box_mm is the box of the body holding the feature.
     Below 360 degrees direction_check tells whether those faces lie on the side the rule predicts.
-    Straight profile edges along the axis with both ends within 0.002 mm of it are put exactly on it (moved_to_axis lists the
-    points): rounded coordinates would otherwise leave a hairline hole or make the revolve fail. status "warn" with material_changed=false means the
-    feature exists but the part did not change; merged_bodies names the bodies a boss joined into one.
+    Straight profile edges along the axis with both ends within 0.002 mm of it are put exactly on it (moved_to_axis lists
+    the points): rounded coordinates would otherwise leave a hairline hole or make the revolve fail.
+    status "warn" with material_changed=false means the feature exists but the part did not change; merged_bodies names
+    the bodies a boss joined into one new body.
     """
 
     def op():
@@ -7596,7 +7601,8 @@ def solidworks_sketch_and_revolve(params: SolidWorksSketchAndRevolveInput) -> st
                 "feature_created": False,
                 "sketch_name": str(sketch_ref),
                 "suggestion": "The sketch was created but the revolve did not build. Check that the profile is closed, "
-                              "does not self-intersect and, for a cut, that it overlaps existing material.",
+                              "does not self-intersect, does not touch the axis at a single point (move that point 0.001 mm "
+                              "away or give the profile an edge on the axis) and, for a cut, that it overlaps existing material.",
             }
         joins = params.merge and not params.cut
         effect = feature_effect(model, feature, before, joins, separable=joins)
@@ -7654,7 +7660,7 @@ def solidworks_revolve(params: SolidWorksRevolveInput) -> str:
     """Revolve a sketch profile about an axis to create a solid of revolution.
 
     status "warn" with material_changed=false means the feature exists but the part did not change (the new volume lies
-    inside existing material); merged_bodies names the bodies that became one."""
+    inside existing material); merged_bodies names the bodies the revolve joined, given when they became one new body."""
 
     def op():
         from scripts.sw_feature_effect import feature_effect, solid_state
@@ -8551,11 +8557,14 @@ def solidworks_save_document(params: SolidWorksSaveDocumentInput = SolidWorksSav
 def solidworks_close_documents(params: SolidWorksCloseDocumentsInput = SolidWorksCloseDocumentsInput()) -> str:
     """Close the active document or all documents in the current SolidWorks session.
 
-    The result names what was saved, discarded or left open; changes are written only with save_changes=true."""
+    The result names what was saved, discarded or left open; changes are written only with save_changes=true.
+    status "incomplete" lists documents that stay loaded (still_open); status "warn" explains lost or unmarked changes."""
 
     def op():
         if params.save_changes and params.discard_unsaved_changes:
             raise ValueError("save_changes and discard_unsaved_changes exclude each other.")
+        if params.close_all and params.save_changes and not params.allowed_document_roots:
+            raise ValueError("close_all with save_changes needs allowed_document_roots: only documents under them are written.")
         if params.paths:
             if params.close_all or params.allowed_document_roots or params.expected_document_path or params.expected_document_title:
                 raise ValueError("paths is not combined with close_all, allowed_document_roots or a single-document guard.")
@@ -8579,25 +8588,16 @@ def solidworks_close_documents(params: SolidWorksCloseDocumentsInput = SolidWork
         if params.close_all:
             if params.expected_document_path or params.expected_document_title:
                 raise ValueError("A single-document guard cannot authorize close_all. Pass allowed_document_roots or close each expected document separately.")
-            result = close_all_documents(sw, save_changes=params.save_changes,
-                                         discard_unsaved_changes=params.discard_unsaved_changes)
+            result = close_all_documents(sw, discard_unsaved_changes=params.discard_unsaved_changes)
             # 文档已关闭，其 ISketch 引用必须立即释放；否则常驻进程会一直持有
             # 已关闭文档的 COM 对象，导致 SolidWorks 侧无法释放文档。
             clear_sketch_selection_cache()
             _forget_closed_documents(sw)
             return {"closed": "all", **result}
-        title = get_com_member(model, "GetTitle")
-        changed = bool(get_com_member(model, "GetSaveFlag"))
-        if changed and params.save_changes:
-            if not get_com_member(model, "GetPathName"):
-                raise ValueError(f"{title} has never been saved: save it with solidworks_save_document and a path first.")
-            if not save_document(model):
-                raise RuntimeError(f"The changes of {title} were not saved, the document stays open.")
-        sw.CloseDoc(title)
+        result = close_document(sw, model, save_changes=params.save_changes)
         clear_sketch_selection_cache(model)
         _forget_closed_documents(sw)
-        return {"status": "ok", "closed": title,
-                **({"saved" if params.save_changes else "discarded_unsaved_changes": True} if changed else {})}
+        return result
 
     return _run_locked(op, params.response_format)
 

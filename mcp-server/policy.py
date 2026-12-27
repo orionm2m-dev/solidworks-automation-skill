@@ -117,7 +117,7 @@ _NOTES: dict[str, str] = {
     "solidworks_review_active": "会落盘预览图与审视报告。",
     "solidworks_recover": "会解除阻塞对话框并重置会话状态。",
     "solidworks_connect": "可能启动新的 SolidWorks 进程。",
-    "solidworks_close_documents": "可关闭全部文档，未保存修改会丢失。",
+    "solidworks_close_documents": "可关闭全部文档；未带 save_changes 关闭活动文档或带 discard_unsaved_changes 时，未保存修改会丢失；save_changes 会覆盖磁盘上的文件。",
     "solidworks_pack_and_go": "向目标目录批量复制，可能覆盖已有文件。",
     "solidworks_batch_export_files": "批量落盘，可能覆盖已有输出。",
     "solidworks_clear_decals": "删除当前零件的全部贴图。",

@@ -25,9 +25,9 @@ class FakeSw:
     def GetDocuments(self):
         return list(self.docs)
 
-    def CloseDoc(self, title):
-        self.closed.append(title)
-        self.docs = [d for d in self.docs if d.GetTitle() != title or d.GetTitle() in self.sticky]
+    def CloseDoc(self, path):
+        self.closed.append(path.rsplit("\\", 1)[-1])
+        self.docs = [d for d in self.docs if d.GetPathName() != path or d.GetTitle() in self.sticky]
 
 
 ROOT = "C:\\work\\"
