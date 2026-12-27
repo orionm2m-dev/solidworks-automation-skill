@@ -152,6 +152,7 @@ class DocumentTargetTests(unittest.TestCase):
     def test_opening_and_closing_drop_the_records_of_closed_documents(self):
         """A record must not outlive its document: something else may load the file again in between."""
         from scripts import sw_open_report
+        from scripts.sw_connect import get_com_member
         for call in (lambda path: server.solidworks_open_document(server.SolidWorksOpenDocumentInput(path=path)),
                      lambda path: server.solidworks_close_documents(server.SolidWorksCloseDocumentsInput(paths=[path]))):
             with tempfile.TemporaryDirectory() as directory:
@@ -163,6 +164,8 @@ class DocumentTargetTests(unittest.TestCase):
                      patch.object(server, "_selected_process_id", 7), patch.dict(sw_open_report._loaded, {7: records}, clear=True), \
                      patch.object(server, "connect_solidworks", return_value=(sw, None), create=True), \
                      patch.object(server, "open_document", return_value=object(), create=True), \
+                     patch.object(server, "get_com_member", get_com_member, create=True), \
+                     patch.object(server, "clear_sketch_selection_cache", create=True), \
                      patch.object(server, "close_documents_by_paths", return_value={"status": "ok"}, create=True), \
                      patch.object(server, "activate_source_document", return_value=object(), create=True), \
                      patch.object(server, "_model_summary", return_value={"path": "", "type": 1}):
