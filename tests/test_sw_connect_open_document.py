@@ -92,3 +92,25 @@ def test_step_import_falls_back_to_dynamic_loadfile4(tmp_path, monkeypatch):
     )
 
     assert sw_connect.open_document(GeneratedSolidWorks(), source) is expected
+
+
+def test_load_codes_of_a_successful_open_reach_the_caller(tmp_path):
+    """@brief 成功打开时 OpenDoc6 的错误码与警告码也要交给调用方；复用已打开文档时为零。"""
+    source = tmp_path / "assembly.sldasm"
+    source.write_bytes(b"assembly")
+    model, opened = FakeModel(), []
+
+    class FakeSolidWorks:
+        def GetOpenDocumentByName(self, _path):
+            return model if opened else None
+
+        def OpenDoc6(self, _path, _doc_type, _options, _configuration, errors, warnings):
+            opened.append(1)
+            errors.value, warnings.value = 2, 1048576
+            return model
+
+    first, second = {}, {}
+    assert sw_connect.open_document(FakeSolidWorks(), source, load_report=first) is model
+    assert sw_connect.open_document(FakeSolidWorks(), source, load_report=second) is model
+    assert first == {"errors": 2, "warnings": 1048576, "reused": False}
+    assert second == {"errors": 0, "warnings": 0, "reused": True}

@@ -493,6 +493,12 @@ def collect_bounding_box(model):
     scaled = [float(value) * _MM_PER_M for value in values[:6]]
     minimum, maximum = scaled[:3], scaled[3:6]
     size = [abs(maximum[index] - minimum[index]) for index in range(3)]
+    if max(size) < 1e-6:
+        # SOLIDWORKS answers zeros for a document without geometry; a zero box must not pass for a measurement.
+        result["errors"].append("nothing to measure: SOLIDWORKS gave a zero box; the document has no visible geometry"
+                                + (" (its components are suppressed, empty or their files are missing)"
+                                   if doc_type == _SW_DOC_ASSEMBLY else ""))
+        return result
     result["min_corner_mm"] = [_round(value, 6) for value in minimum]
     result["max_corner_mm"] = [_round(value, 6) for value in maximum]
     result["size_mm"] = [_round(value, 6) for value in size]

@@ -57,6 +57,16 @@ def _validate(output_path, width, height, zoom_box_mm, background_rgb, display_m
     return path, box
 
 
+def is_blank(path):
+    """@brief 整张图片只有一种颜色时返回 True；无法读取图片时返回 None。"""
+    try:
+        from PIL import Image
+        with Image.open(path) as image:
+            return image.convert("RGB").getcolors(maxcolors=1) is not None
+    except Exception:  # noqa: BLE001 - 检查失败不能影响已保存的图片
+        return None
+
+
 def run_render_view(sw, model, *, process_id, expected_document_path, output_path,
                     width=3200, height=2000, yaw_deg=20.0, pitch_deg=12.0, zoom_box_mm=None,
                     perspective=True, display_mode="shaded", background_rgb=(255, 255, 255),
@@ -158,6 +168,7 @@ def run_render_view(sw, model, *, process_id, expected_document_path, output_pat
                 image.convert("RGB").save(path)
             bitmap.unlink()
         report["bytes"] = path.stat().st_size
+        report["blank"] = is_blank(path)
         report["status"] = "ok"
     finally:
         # 逐项恢复；恢复失败单独记录，不能掩盖原始异常。
@@ -189,4 +200,8 @@ def run_render_view(sw, model, *, process_id, expected_document_path, output_pat
             report["after_error"] = f"{type(exc).__name__}: {exc}"
     if report["restore_errors"] or report.get("saved_file_unchanged") is not True:
         report["status"] = "warn"
+    if report.get("blank"):
+        report["status"] = "warn"
+        report["warning"] = ("the picture is one plain colour, nothing of the model is in it: check zoom_box_mm, hidden or suppressed "
+                             "components and missing component files (solidworks_open_document lists them)")
     return report

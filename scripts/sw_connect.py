@@ -990,7 +990,7 @@ def interconnect_document_type(file_path):
     return None
 
 
-def open_document(sw, file_path, read_only=False, silent=False, raise_on_error=False):
+def open_document(sw, file_path, read_only=False, silent=False, raise_on_error=False, load_report=None):
     """
     打开已有文档。
 
@@ -1000,6 +1000,7 @@ def open_document(sw, file_path, read_only=False, silent=False, raise_on_error=F
         read_only: 是否以只读模式打开
         silent: 是否静默打开
         raise_on_error: 打开失败时是否抛出异常
+        load_report: 可选字典；写入 errors、warnings（OpenDoc6 / LoadFile4 的代码，成功打开时也可能非零）与 reused
 
     返回:
         IModelDoc2 对象
@@ -1020,6 +1021,8 @@ def open_document(sw, file_path, read_only=False, silent=False, raise_on_error=F
         existing_model = None
     if existing_model is not None:
         print(f"已复用打开文档: {file_path}")
+        if load_report is not None:
+            load_report.update(errors=0, warnings=0, reused=True)
         return existing_model
 
     ext = os.path.splitext(file_path)[1].lower()
@@ -1082,6 +1085,8 @@ def open_document(sw, file_path, read_only=False, silent=False, raise_on_error=F
                 errors.value = int(values[1])
             if len(values) > 2 and values[2] is not None:
                 warnings.value = int(values[2])
+    if load_report is not None:
+        load_report.update(errors=int(errors.value or 0), warnings=int(warnings.value or 0), reused=False)
     if model:
         print(f"已打开: {file_path}")
     else:
