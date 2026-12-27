@@ -85,7 +85,31 @@ def test_real_gap_and_arcs_stay_as_given():
     assert [v[2] for v in snapped] == [0.0, 0.414, 0.0] and [index for index, _shift in moved] == [0, 2]
 
 
-def test_points_that_fall_together_on_the_axis_are_refused():
-    tip = verts([[0, 0], [5, 0], [0.0015, 10], [0, 10]])
-    with pytest.raises(ValueError, match=r"profile_points_mm\[2\] and the next vertex"):
-        snap_to_axis(tip, (0.0, 0.0), (0.0, 0.01))
+CUSP = [[0, 0]] + [[round(2 * (1 - k / 50) ** 2, 4), round(20 * k / 50, 4)] for k in range(51)]  # …, [0.0032, 19.2], [0.0008, 19.6], [0, 20]
+
+
+@pytest.mark.parametrize("points", [
+    CUSP,                                               # острая вершина: перед ней точка контура в 0,8 мкм от оси
+    [[-x, y] for x, y in CUSP],
+    CUSP[::-1],
+    [[0, 0], [5, 0], [0.0015, 10], [0, 10]],            # вершина шириной 1,5 мкм
+    [[0.0005, 5], [10, 0], [10, 10]],                   # контур касается оси одной точкой
+    [[-0.0005, 5], [10, 0], [10, 10]],
+    [[0, 0, 0.4], [0.0005, 10], [10, 5]],               # к оси подходит дуга, а не прямая
+])
+def test_points_that_do_not_bound_an_edge_on_the_axis_stay(points):
+    """Со складкой на оси и с касанием в одной точке SolidWorks тело не строит, а с исходными точками строит."""
+    profile = verts(points)
+    snapped, moved = snap_to_axis(profile, (0.0, 0.0), (0.0, 0.02))
+    assert moved == [] and [v[:2] for v in snapped] == [pytest.approx(v[:2], abs=1e-15) for v in profile]
+
+
+def test_longest_edge_wins_and_separate_edges_are_moved_together():
+    spindle = verts([[0.0009, 0.4], [3, 10], [0.0008, 19.6], [0.0004, 20], [-0.0003, 0]])  # вершины с обоих концов
+    snapped, moved = snap_to_axis(spindle, (0.0, 0.0), (0.0, 0.02))
+    assert [index for index, _shift in moved] == [3, 4] and [v[0] for v in snapped] == pytest.approx([0.9e-6, 0.003, 0.8e-6, 0.0, 0.0], abs=1e-15)
+    dumbbell = verts([[0.0004, 0], [5, 0], [5, 5], [0.0006, 5], [0.0006, 3], [2, 3], [2, 2], [0.0004, 2]])
+    snapped, moved = snap_to_axis(dumbbell, (0.0, 0.0), (0.0, 0.005))
+    assert [index for index, _shift in moved] == [0, 3, 4, 7]
+    split = verts([[0.0004, 0], [5, 0], [5, 9], [0.0004, 9], [0.0005, 6], [0.0006, 3]])  # одна сторона из трёх отрезков
+    assert [index for index, _shift in snap_to_axis(split, (0.0, 0.009), (0.0, 0.0))[1]] == [0, 3, 4, 5]

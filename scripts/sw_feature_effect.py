@@ -3,7 +3,9 @@
 SOLIDWORKS 2026 实测：
 - 合并的凸台（拉伸、旋转）若完全落在已有材料之内，仍返回特征，不报错，但它没有任何面，实体的面数与体积不变；
 - 没有面并不等于没有变化：切掉整个实体的切除同样没有面，但实体数量减少，因此必须同时比较实体；
-- 合并的凸台会把它碰到的所有实体并成一个，新实体以该特征命名，原来的实体名称消失。
+- 合并的凸台会把它碰到的所有实体并成一个，新实体以该特征命名，原来的实体名称消失；
+- 只碰到一个实体时，该实体同样改用特征的名称，因此名称消失不等于合并；多轮廓草图可以得到几个新实体；
+- 实体随特征改名：必须在给特征改名之前读取实体名称。
 """
 try:
     from .sw_connect import get_com_member
@@ -35,11 +37,12 @@ def solid_state(model):
         return None
 
 
-def feature_effect(model, feature, before, joins=True):
+def feature_effect(model, feature, before, joins=True, separable=False):
     """
-    @brief 特征建立之后的结果字段与提示。
+    @brief 特征建立之后的结果字段与提示；在给特征改名之前调用。
     @param before 建立特征之前的 solid_state。
     @param joins True 表示会与已有实体合并的凸台；切除与独立实体为 False。
+    @param separable 调用的工具此时是否接受 merge=false，决定提示中是否给出这一办法。
     @return (fields, note)：fields 只含有变化的内容——solid_bodies（实体数变化）、merged_bodies（被并成一个的实体）、
         material_changed=False（零件未变）；note 为零件未变时的提示，否则为 None。
     """
@@ -50,18 +53,20 @@ def feature_effect(model, feature, before, joins=True):
         names = _names(model)
         if len(names) != len(before["names"]):
             fields["solid_bodies"] = {"before": len(before["names"]), "after": len(names)}
-            if joins and len(names) < len(before["names"]):
-                fields["merged_bodies"] = [name for name in before["names"] if name not in names]
-            return fields, None
-        if list(get_com_member(feature, "GetFaces") or []):
+        gone = [name for name in before["names"] if name not in names]
+        if joins and len(gone) > 1 and len([name for name in names if name not in before["names"]]) == 1:
+            fields["merged_bodies"] = gone
+        if fields or list(get_com_member(feature, "GetFaces") or []):
             return fields, None
         faces, volume = _size(model)
     except Exception:
         return fields, None
     if faces != before["size"][0] or abs(volume - before["size"][1]) > SAME_VOLUME * max(volume, before["size"][1]):
         return fields, None
-    fields["material_changed"] = False
+    note = "the feature is in the tree but the part is unchanged"
     if joins:
-        return fields, ("the feature is in the tree but the part is unchanged: its volume lies entirely inside existing material; "
-                        "check the plane, the profile position and the direction, or use merge=false for a separate body")
-    return fields, "the feature is in the tree but the part is unchanged: check the plane, the profile position and the direction"
+        note += ": its volume lies entirely inside existing material"
+    note += "; check the plane, the profile position and the direction"
+    if separable:
+        note += ", or use merge=false for a separate body"
+    return {"material_changed": False}, note

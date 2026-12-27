@@ -4714,10 +4714,9 @@ def _feature_face_boxes(feature) -> Tuple[list, list]:
     return faces, [box for box in boxes if len(box) == 6]
 
 
-def _report_effect(result, model, feature, before, joins=True) -> bool:
-    """Add what the feature did to the solid bodies; True when the part did not change (status becomes warn)."""
-    from scripts.sw_feature_effect import feature_effect
-    fields, note = feature_effect(model, feature, before, joins)
+def _report_effect(result, effect) -> bool:
+    """Add what the feature did to the solid bodies (feature_effect); True when the part did not change (status becomes warn)."""
+    fields, note = effect
     result.update(fields)
     if note:
         result["status"] = "warn"
@@ -7402,11 +7401,11 @@ def solidworks_sketch_and_extrude(params: SolidWorksSketchOnPlaneInput) -> str:
     This is the main modeling entry point: one call creates a sketch and the feature built
     from it, so the sketch object reference is never lost between calls.
     status "warn" with material_changed=false means the feature exists but the part did not change (the boss lies inside
-    existing material). A merging boss joins every body it touches: merged_bodies names them, merge=false avoids it.
+    existing material). A merging boss joins every body it touches into one: merged_bodies names them, merge=false avoids it.
     """
 
     def op():
-        from scripts.sw_feature_effect import solid_state
+        from scripts.sw_feature_effect import feature_effect, solid_state
         sw, model = _active_part_required(params)
 
         if params.shape == "circle" and params.radius_mm is None:
@@ -7481,6 +7480,8 @@ def solidworks_sketch_and_extrude(params: SolidWorksSketchOnPlaneInput) -> str:
                 ),
             }
 
+        joins = params.merge and not params.cut
+        effect = feature_effect(model, feature, before, joins, separable=joins and not params.midplane)
         if params.feature_name:
             feature.Name = params.feature_name
         result = {
@@ -7501,7 +7502,7 @@ def solidworks_sketch_and_extrude(params: SolidWorksSketchOnPlaneInput) -> str:
         if params.color:
             result["color"] = params.color
             result["appearance_ok"] = bool(set_feature_appearance(feature, params.color))
-        if _report_effect(result, model, feature, before, joins=params.merge and not params.cut):
+        if _report_effect(result, effect):
             return result
         if params.start_offset_mm or not params.merge or params.color:
             result["feature_box_mm"] = _feature_box_mm(feature)
@@ -7521,7 +7522,8 @@ class SolidWorksSketchAndRevolveInput(ActiveDocumentInput):
                     "The centerline runs from -X to +X (sketch_x), from -Y to +Y (sketch_y) or from axis_points_mm[0] "
                     "to axis_points_mm[1]; this order sets the turn direction, see angle_deg.")
     axis_points_mm: Optional[List[List[float]]] = Field(default=None, min_length=2, max_length=2,
-        description="Two points [x, y] (mm) of the axis line, only with axis='points'. Their order sets the turn "
+        description="Two points [x, y] (mm) of the axis line, only with axis='points'. Take them at the ends of the profile: "
+                    "rounding errors grow beyond points that are close together. Their order sets the turn "
                     "direction when angle_deg < 360: swapping them turns the profile the other way.")
     angle_deg: float = Field(default=360.0, gt=0.0, le=360.0,
         description="Revolve angle. Below 360 the profile turns about the centerline by the right-hand rule: thumb "
@@ -7562,13 +7564,13 @@ def solidworks_sketch_and_revolve(params: SolidWorksSketchAndRevolveInput) -> st
     feature_box_mm is the box of the faces this feature created, each limited to the solid swept by the profile,
     so faces merged with earlier geometry do not widen it; body_box_mm is the box of the body holding the feature.
     Below 360 degrees direction_check tells whether those faces lie on the side the rule predicts.
-    Profile points within 0.002 mm of the axis are moved exactly onto it (moved_to_axis lists them): rounded coordinates
-    would otherwise leave a hairline hole or make the revolve fail. status "warn" with material_changed=false means the
+    Straight profile edges along the axis with both ends within 0.002 mm of it are put exactly on it (moved_to_axis lists the
+    points): rounded coordinates would otherwise leave a hairline hole or make the revolve fail. status "warn" with material_changed=false means the
     feature exists but the part did not change; merged_bodies names the bodies a boss joined into one.
     """
 
     def op():
-        from scripts.sw_feature_effect import solid_state
+        from scripts.sw_feature_effect import feature_effect, solid_state
         from scripts.sw_revolve import (axis_segment, check_profile_side, revolve_feature, revolve_feature_box, snap_to_axis,
                                         sweep_box)
         sw, model = _active_part_required(params)
@@ -7596,6 +7598,8 @@ def solidworks_sketch_and_revolve(params: SolidWorksSketchAndRevolveInput) -> st
                 "suggestion": "The sketch was created but the revolve did not build. Check that the profile is closed, "
                               "does not self-intersect and, for a cut, that it overlaps existing material.",
             }
+        joins = params.merge and not params.cut
+        effect = feature_effect(model, feature, before, joins, separable=joins)
         if params.feature_name:
             feature.Name = params.feature_name
         result = {
@@ -7619,7 +7623,7 @@ def solidworks_sketch_and_revolve(params: SolidWorksSketchAndRevolveInput) -> st
         if params.color:
             result["color"] = params.color
             result["appearance_ok"] = bool(set_feature_appearance(feature, params.color))
-        if _report_effect(result, model, feature, before, joins=params.merge and not params.cut):
+        if _report_effect(result, effect):
             return result
         faces, face_boxes = _feature_face_boxes(feature)
         expected = opposite = None
@@ -7650,10 +7654,10 @@ def solidworks_revolve(params: SolidWorksRevolveInput) -> str:
     """Revolve a sketch profile about an axis to create a solid of revolution.
 
     status "warn" with material_changed=false means the feature exists but the part did not change (the new volume lies
-    inside existing material); merged_bodies names the bodies the revolve joined into one."""
+    inside existing material); merged_bodies names the bodies that became one."""
 
     def op():
-        from scripts.sw_feature_effect import solid_state
+        from scripts.sw_feature_effect import feature_effect, solid_state
         sw, model = _active_part_required(params)
         before = solid_state(model)
         feature = revolve_boss(model, params.sketch_name, math.radians(params.angle_deg),
@@ -7674,7 +7678,7 @@ def solidworks_revolve(params: SolidWorksRevolveInput) -> str:
             "angle_deg": params.angle_deg,
             "document": _model_summary(model),
         }
-        _report_effect(result, model, feature, before)
+        _report_effect(result, feature_effect(model, feature, before))
         return result
 
     return _run_locked(op, params.response_format)
