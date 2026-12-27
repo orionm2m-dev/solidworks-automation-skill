@@ -3641,7 +3641,8 @@ class SolidWorksRevolveInput(ActiveDocumentInput):
 
     sketch_name: str = Field(..., min_length=1, description="Profile sketch name.")
     angle_deg: float = Field(default=360.0, gt=0.0, le=360.0, description="Revolve angle, degrees.")
-    axis_sketch_name: Optional[str] = Field(default=None, max_length=240, description="Optional axis sketch name.")
+    axis_sketch_name: Optional[str] = Field(default=None, max_length=240,
+        description="Sketch that holds the axis: its only centerline, or its only line. Default: the centerline in the profile sketch.")
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
 
 
@@ -7673,8 +7674,9 @@ def solidworks_revolve(params: SolidWorksRevolveInput) -> str:
                 "status": "error",
                 "feature_created": False,
                 "suggestion": (
-                    "Revolve failed. The profile must be closed and must not cross the revolve axis; "
-                    "provide axis_sketch_name or pre-select a centerline/edge."
+                    "Revolve failed. The profile must be closed, must not cross the revolve axis and must not touch it at a "
+                    "single point only; draw one centerline in the profile sketch or name the sketch holding the axis in "
+                    "axis_sketch_name."
                 ),
             }
         result = {
