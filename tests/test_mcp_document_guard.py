@@ -129,27 +129,25 @@ class DocumentTargetTests(unittest.TestCase):
 
     def test_open_with_a_lost_component_file_answers_warn(self):
         """OpenDoc6 returns the assembly together with error 2: the tool must pass the code on and name the component."""
-        class Bolt:
-            Name2, GetPathName, GetSuppression = "bolt-1", r"C:\no_such_folder\bolt.SLDPRT", 0
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            top, lost = Path(directory) / "top.SLDASM", str(Path(directory) / "bolt.SLDPRT")
+            top.touch()
+            bolt = SimpleNamespace(Name2="bolt-1", GetPathName=lost, GetSuppression=0)
+            assembly = SimpleNamespace(GetPathName=str(top), GetComponents=lambda _top_level_only: (bolt,))
 
-        class Assembly:
-            GetPathName = r"C:\no_such_folder\top.SLDASM"
+            def opened(_sw, _path, load_report, **_kwargs):
+                load_report.update(errors=2, warnings=0, reused=False)
+                return assembly
 
-            def GetComponents(self, _top_level_only):
-                return (Bolt(),)
-
-        def opened(_sw, _path, load_report, **_kwargs):
-            load_report.update(errors=2, warnings=0, reused=False)
-            return Assembly()
-
-        with patch.object(server, "_load_automation_modules"), patch.object(server, "_coinitialize"), \
-             patch.object(server, "connect_solidworks", return_value=(object(), None), create=True), \
-             patch.object(server, "open_document", side_effect=opened, create=True), \
-             patch.object(server, "activate_source_document", side_effect=lambda _sw, model, _path: model, create=True), \
-             patch.object(server, "_model_summary", return_value={"path": Assembly.GetPathName, "type": 2}):
-            result = json.loads(server.solidworks_open_document(server.SolidWorksOpenDocumentInput(path=Assembly.GetPathName)))
+            with patch.object(server, "_load_automation_modules"), patch.object(server, "_coinitialize"), \
+                 patch.object(server, "connect_solidworks", return_value=(object(), None), create=True), \
+                 patch.object(server, "open_document", side_effect=opened, create=True), \
+                 patch.object(server, "activate_source_document", side_effect=lambda _sw, model, _path: model, create=True), \
+                 patch.object(server, "_model_summary", return_value={"path": str(top), "type": 2}):
+                result = json.loads(server.solidworks_open_document(server.SolidWorksOpenDocumentInput(path=str(top))))
         self.assertEqual(result["status"], "warn")
-        self.assertEqual(result["components"]["missing"], [{"name": "bolt-1", "path": Bolt.GetPathName}])
+        self.assertEqual(result["components"]["missing"], [{"name": "bolt-1", "path": lost}])
         self.assertIn("bolt-1", result["warnings"][0])
 
     def test_no_cad_operations_skip_desktop_lock(self):
