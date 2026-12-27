@@ -24,8 +24,8 @@ SW_COMPONENT_SUPPRESSED = 0  # 1 与 4 为轻化，5 为内部 ID 不匹配
 COMPONENT_TIME_BUDGET_S = 5.0
 LISTED = 20
 # 缺少文件时打开的装配体会被标记为已修改，不带 discard_unsaved_changes 的关闭会被拒绝
-CLOSE_AND_REOPEN = ("close the assembly with solidworks_close_documents (paths, discard_unsaved_changes=true: SOLIDWORKS marks it as "
-                    "changed by itself) and open it again")
+CLOSE_AND_REOPEN = ("close every open assembly that contains them with solidworks_close_documents (paths, "
+                    "discard_unsaved_changes=true: SOLIDWORKS marks such assemblies as changed by itself) and open it again")
 
 # 进程 -> {文档路径（规范化）: [错误码, 警告码, 丢失文件的规范化路径集合]}，由本服务真正加载文档时写入。
 # 文档仍打开时 OpenDoc6 不会重新加载，也不再给出这些代码，只能沿用当时的结果。
