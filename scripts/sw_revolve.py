@@ -102,7 +102,7 @@ def snap_to_axis(vertices, p1, p2, tolerance=AXIS_SNAP_M):
 
     accepted = []
     near = {index for index, distance in enumerate(away) if distance <= tolerance}
-    if len(near) == len(vertices):
+    if len(near) == len(vertices) and not any(bulge for _x, _y, bulge in vertices):
         return list(vertices), []
     for chain in sorted(_axis_chains(vertices, along, near), key=lambda item: (not exact.issuperset(item[0]), item[1] - item[2])):
         if _apart(chain, accepted):

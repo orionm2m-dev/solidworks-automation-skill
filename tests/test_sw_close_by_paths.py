@@ -5,6 +5,8 @@ from scripts import sw_connect
 
 
 class FakeDoc:
+    Visible = True
+
     def __init__(self, path, dirty=False):
         self.path, self.dirty = path, dirty
 
