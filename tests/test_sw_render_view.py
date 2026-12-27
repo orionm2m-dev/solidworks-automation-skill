@@ -3,7 +3,7 @@ import math
 
 import pytest
 
-from scripts.sw_render_view import _validate, is_blank, view_rotation_data
+from scripts.sw_render_view import _validate, plain_picture_warning, single_colour, view_rotation_data
 
 
 def test_front_view_is_identity():
@@ -61,12 +61,16 @@ def test_validate_rejects_bad_values(tmp_path, kwargs):
 
 
 @pytest.mark.parametrize("suffix", [".png", ".bmp"])
-def test_blank_picture_is_told_from_one_with_a_single_drawn_pixel(tmp_path, suffix):
+def test_empty_picture_is_told_from_a_drawn_one_and_from_one_filled_by_a_face(tmp_path, suffix):
     image_module = pytest.importorskip("PIL.Image")
-    image = image_module.new("RGB", (640, 480), (255, 255, 255))
-    image.save(tmp_path / f"blank{suffix}")
-    image.putpixel((320, 240), (254, 255, 255))
-    image.save(tmp_path / f"drawn{suffix}")
-    assert is_blank(tmp_path / f"blank{suffix}") is True
-    assert is_blank(tmp_path / f"drawn{suffix}") is False
-    assert is_blank(tmp_path / "absent.png") is None
+    white, results = (255, 255, 255), {}
+    for name, colour, pixel in (("empty", white, None), ("drawn", white, (250, 255, 255)), ("face", (200, 205, 230), None)):
+        image = image_module.new("RGB", (640, 480), colour)
+        if pixel:
+            image.putpixel((320, 240), pixel)
+        image.save(tmp_path / f"{name}{suffix}")
+        results[name] = plain_picture_warning(single_colour(tmp_path / f"{name}{suffix}"), white)
+    assert results["empty"][0] is True and "missing component files" in results["empty"][1]
+    assert results["drawn"] == (False, None)
+    assert results["face"][0] is False and "[200, 205, 230]" in results["face"][1] and "zoom_box_mm" in results["face"][1]
+    assert single_colour(tmp_path / "absent.png") is None

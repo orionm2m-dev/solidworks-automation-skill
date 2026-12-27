@@ -57,14 +57,25 @@ def _validate(output_path, width, height, zoom_box_mm, background_rgb, display_m
     return path, box
 
 
-def is_blank(path):
-    """@brief 整张图片只有一种颜色时返回 True；无法读取图片时返回 None。"""
+def single_colour(path):
+    """@brief 整张图片只有一种颜色时返回该 RGB；否则或无法读取图片时返回 None。"""
     try:
         from PIL import Image
         with Image.open(path) as image:
-            return image.convert("RGB").getcolors(maxcolors=1) is not None
+            colours = image.convert("RGB").getcolors(maxcolors=1)
     except Exception:  # noqa: BLE001 - 检查失败不能影响已保存的图片
         return None
+    return tuple(colours[0][1]) if colours else None
+
+
+def plain_picture_warning(colour, background_rgb):
+    """@brief 单色图片的说明：与背景同色为空画面，否则是一个均匀着色的面占满了画面。返回 (blank, 说明)。"""
+    if colour is None:
+        return False, None
+    if all(abs(a - b) <= 3 for a, b in zip(colour, background_rgb)):
+        return True, ("the picture is empty, only the background is in it: check zoom_box_mm, hidden or suppressed components "
+                      "and missing component files (solidworks_open_document lists them)")
+    return False, f"the picture is one plain colour {list(colour)}, probably a single face fills the frame: enlarge zoom_box_mm"
 
 
 def run_render_view(sw, model, *, process_id, expected_document_path, output_path,
@@ -168,7 +179,9 @@ def run_render_view(sw, model, *, process_id, expected_document_path, output_pat
                 image.convert("RGB").save(path)
             bitmap.unlink()
         report["bytes"] = path.stat().st_size
-        report["blank"] = is_blank(path)
+        report["blank"], plain = plain_picture_warning(single_colour(path), background_rgb)
+        if plain:
+            report["warning"] = plain
         report["status"] = "ok"
     finally:
         # 逐项恢复；恢复失败单独记录，不能掩盖原始异常。
@@ -200,8 +213,6 @@ def run_render_view(sw, model, *, process_id, expected_document_path, output_pat
             report["after_error"] = f"{type(exc).__name__}: {exc}"
     if report["restore_errors"] or report.get("saved_file_unchanged") is not True:
         report["status"] = "warn"
-    if report.get("blank"):
+    if report.get("warning"):
         report["status"] = "warn"
-        report["warning"] = ("the picture is one plain colour, nothing of the model is in it: check zoom_box_mm, hidden or suppressed "
-                             "components and missing component files (solidworks_open_document lists them)")
     return report
