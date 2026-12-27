@@ -26,21 +26,23 @@ LISTED = 20
 CLOSE_AND_REOPEN = ("close the assembly with solidworks_close_documents (paths, discard_unsaved_changes=true: SOLIDWORKS marks it as "
                     "changed by itself) and open it again")
 
-# 装配体路径 -> 上次真正加载时丢失文件的组件名；文档仍打开时用来说明它没有被重新加载。
-_lost_at_load = {}
+# (进程, 文档路径) -> 本服务真正加载该文档时得到的 (错误码, 警告码, 丢失文件的组件名)。
+# 文档仍打开时 OpenDoc6 不会重新加载，也不再给出这些代码，只能沿用当时的结果。
+_loaded = {}
 
 
 def _names(names):
     return ", ".join(names[:5]) + (", ..." if len(names) > 5 else "")
 
 
-def component_file_report(assembly, files_lost=False, lost_before=(), exists=os.path.isfile, clock=time.monotonic):
-    """@brief 统计全部层级的组件：总数与已压缩数；files_lost 时列出丢失文件的组件。
+def component_file_report(assembly, files_lost, lost_before=(), exists=os.path.isfile, clock=time.monotonic):
+    """@brief 统计全部层级的组件：总数与已压缩数，以及没有文件的组件。
 
-    @param files_lost 本次加载返回了错误码 2。
-    @param lost_before 文档已打开时：先前加载丢失的组件名；仍被压缩的列入 not_loaded。
+    @param files_lost 加载时是否返回错误码 2；None 表示不知道（文档不是由本服务加载的）。
+        False 时已压缩的组件都是用户主动压缩的，不检查文件。
+    @param lost_before 加载时丢失文件的组件名；文件已补上但仍被压缩的列入 not_loaded。
     超过时限时 components_checked 小于 components。
-    @return (报告, 丢失文件的组件名, 仍未加载的组件名)。"""
+    @return (报告, 没有文件的组件名, 仍未加载的组件名)。"""
     try:
         components = list(get_com_member(assembly, "GetComponents", False) or [])
         folder = ntpath.dirname(str(get_com_member(assembly, "GetPathName") or ""))
@@ -48,7 +50,7 @@ def component_file_report(assembly, files_lost=False, lost_before=(), exists=os.
         return {"components": None, "error": f"{type(exc).__name__}: {exc}"}, [], []
     deadline, known = clock() + COMPONENT_TIME_BUDGET_S, {}
     checked = suppressed = unread = 0
-    missing, not_loaded = [], []
+    absent, not_loaded = [], []
     for component in components:
         if checked and clock() > deadline:
             break
@@ -57,70 +59,74 @@ def component_file_report(assembly, files_lost=False, lost_before=(), exists=os.
             if int(get_com_member(component, "GetSuppression")) != SW_COMPONENT_SUPPRESSED:
                 continue
             suppressed += 1
-            if not files_lost and not lost_before:
+            if files_lost is False:
                 continue
-            name = str(get_com_member(component, "Name2"))
-            if name in lost_before:
+            name, path = str(get_com_member(component, "Name2")), str(get_com_member(component, "GetPathName") or "")
+            key = ntpath.normcase(path)
+            if key not in known:
+                # SOLIDWORKS 也会在装配体所在文件夹中查找；那里有同名文件的组件不是丢失的
+                known[key] = not path or bool(exists(path)) or bool(exists(ntpath.join(folder, ntpath.basename(path))))
+            if not known[key]:
+                absent.append({"name": name, "path": path})
+            elif name in lost_before:
                 not_loaded.append(name)
-            if files_lost:
-                path = str(get_com_member(component, "GetPathName") or "")
-                key = ntpath.normcase(path)
-                if key not in known:
-                    # SOLIDWORKS 也会在装配体所在文件夹中查找；那里有同名文件的组件不是丢失的
-                    known[key] = not path or bool(exists(path)) or bool(exists(ntpath.join(folder, ntpath.basename(path))))
-                if not known[key]:
-                    missing.append({"name": name, "path": path})
         except Exception:  # noqa: BLE001 - 单个组件读取失败不能中断报告
             unread += 1
-    report = {"components": len(components), "suppressed": suppressed, "missing_files": len(missing)}
-    if missing:
-        report["missing"] = missing[:LISTED]
+    report = {"components": len(components), "suppressed": suppressed,
+              "missing_files": None if files_lost is None else len(absent)}
+    if absent:
+        report["missing" if files_lost else "suppressed_without_file"] = absent[:LISTED]
     if not_loaded:
         report["not_loaded"] = not_loaded[:LISTED]
     if unread:
         report["unreadable"] = unread
     if checked < len(components):
         report["components_checked"] = checked
-    return report, [item["name"] for item in missing], not_loaded
+    return report, [item["name"] for item in absent], not_loaded
 
 
-def report_open(model, path, doc_type, load, exists=os.path.isfile, clock=time.monotonic):
+def report_open(model, path, doc_type, load, process_id=None, exists=os.path.isfile, clock=time.monotonic):
     """@brief 生成 solidworks_open_document 的附加字段与提示；返回 (字段, 提示列表)。提示非空时状态应为 warn。
 
     只读、需要重建等常见警告以及主动压缩的组件只报告，不改变状态。"""
-    fields, notes = {}, []
-    errors, warnings, reused = int(load.get("errors") or 0), int(load.get("warnings") or 0), bool(load.get("reused"))
+    fields, notes, absent = {}, [], []
+    key, reused = (process_id, ntpath.normcase(str(path or ""))), bool(load.get("reused"))
     if reused:
+        errors, warnings, lost_before = _loaded.get(key, (None, 0, ()))
         fields["already_open"] = True
+    else:
+        errors, warnings, lost_before = int(load.get("errors") or 0), int(load.get("warnings") or 0), ()
     if warnings:
         fields["load_warnings"] = {"code": warnings, "names": classify_sw_file_load_warnings(warnings)}
     if errors:
         fields["load_errors"] = {"code": errors, "names": classify_sw_file_load_errors(errors)}
-    key, missing = ntpath.normcase(str(path or "")), []
     if doc_type == SW_DOC_ASSEMBLY:
-        files_lost = bool(errors & ERROR_FILE_NOT_FOUND)
-        lost_before = frozenset(_lost_at_load.get(key, ())) if reused else frozenset()
-        report, missing, not_loaded = component_file_report(model, files_lost, lost_before, exists, clock)
+        files_lost = None if errors is None else bool(errors & ERROR_FILE_NOT_FOUND)
+        report, absent, not_loaded = component_file_report(model, files_lost, lost_before, exists, clock)
         fields["components"] = report
         if report.get("error"):
             notes.append(f"the components could not be read, missing files are not checked: {report['error']}")
-        if missing:
-            notes.append(f"{len(missing)} of {report['components']} components were not loaded, their files are not on this PC "
-                         f"({_names(missing)}): they are not shown and not measured; upload the files next to the assembly, "
+        if absent and files_lost:
+            notes.append(f"{len(absent)} of {report['components']} components were not loaded, their files are not on this PC "
+                         f"({_names(absent)}): they are not shown and not measured; upload the files next to the assembly, "
                          f"{CLOSE_AND_REOPEN}")
+        elif absent:
+            notes.append(f"the assembly was already open, so it is unknown whether files were missing when it was loaded: "
+                         f"{len(absent)} suppressed component(s) have no file on this PC ({_names(absent)}); if they were not "
+                         f"suppressed on purpose, upload the files, save your own changes, if any, then {CLOSE_AND_REOPEN}")
         if not_loaded:
             notes.append(f"the assembly was already open and was not reloaded: {len(not_loaded)} component(s) whose files were "
-                         f"missing when it was opened are still not loaded ({_names(not_loaded)}); save your own changes, if any, then {CLOSE_AND_REOPEN}")
+                         f"missing when it was opened are still not loaded ({_names(not_loaded)}); save your own changes, if any, "
+                         f"then {CLOSE_AND_REOPEN}")
         if report.get("unreadable"):
             notes.append(f"{report['unreadable']} component(s) could not be read")
-        if "components_checked" in report and (files_lost or lost_before):
+        if "components_checked" in report and files_lost is not False:
             notes.append(f"only {report['components_checked']} of {report['components']} components were checked within "
                          f"{COMPONENT_TIME_BUDGET_S:g} s, more of them may be missing")
-        if not reused:
-            _lost_at_load.pop(key, None)
-            if missing:
-                _lost_at_load[key] = missing
-    if errors and not (errors == ERROR_FILE_NOT_FOUND and missing):
+    if key[1] and errors is not None:
+        # 补查到的名字也要记住：第一次可能因超时只查了一部分
+        _loaded[key] = (errors, warnings, tuple(dict.fromkeys((*lost_before, *absent))))
+    if errors and not (errors == ERROR_FILE_NOT_FOUND and (absent or lost_before)):
         notes.insert(0, f"SOLIDWORKS opened the document but reported: {fields['load_errors']['names']}")
     if warnings & WARNING_MISSING_EXTERNAL_REFERENCES:
         notes.append("SOLIDWORKS reports missing external references")

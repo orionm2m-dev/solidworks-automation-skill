@@ -8074,8 +8074,11 @@ def solidworks_open_document(params: SolidWorksOpenDocumentInput) -> str:
     load_warnings / load_errors name what SOLIDWORKS reported although the document opened (read-only, needs rebuild...).
     For an assembly, components counts all levels: suppressed (not shown, not measured; this alone keeps status "ok") and
     missing_files (not loaded because the file is not on this PC). Missing files and load errors make status "warn" and
-    warnings says what to do. already_open: the document was open before this call and was not reloaded, so load codes are
-    unknown and files added since then are not picked up until it is closed and opened again.
+    warnings says what to do. already_open: the document was open before this call and was not reloaded; the load codes are
+    then those of its last opening by this tool, and files added since are not picked up until it is closed and opened
+    again (not_loaded names such components). missing_files is null when something else loaded the assembly:
+    suppressed_without_file then lists components that may be lost or suppressed on purpose. components_checked: the check
+    stopped there on its time limit.
     """
 
     def op():
@@ -8104,7 +8107,7 @@ def solidworks_open_document(params: SolidWorksOpenDocumentInput) -> str:
         if Path(params.path).suffix.lower() in {".sldprt", ".sldasm", ".slddrw"}:
             model = activate_source_document(sw, model, params.path)
         summary = _model_summary(model)
-        fields, notes = report_open(model, summary.get("path"), summary.get("type"), load)
+        fields, notes = report_open(model, summary.get("path"), summary.get("type"), load, _selected_process_id)
         result = {"status": "warn" if notes else "ok", "document": summary, **fields}
         if notes:
             result["warnings"] = notes
