@@ -8072,13 +8072,15 @@ def solidworks_open_document(params: SolidWorksOpenDocumentInput) -> str:
     """Open a SolidWorks document by absolute path and make it available for later MCP tools.
 
     load_warnings / load_errors name what SOLIDWORKS reported although the document opened (read-only, needs rebuild...).
-    For an assembly, components counts all levels: suppressed ones and those whose file is not on this PC. Such
-    components are not shown and not measured, so status is then "warn" and warnings says what to do.
+    For an assembly, components counts all levels: suppressed (not shown, not measured; this alone keeps status "ok") and
+    missing_files (not loaded because the file is not on this PC). Missing files and load errors make status "warn" and
+    warnings says what to do. already_open: the document was open before this call and was not reloaded, so load codes are
+    unknown and files added since then are not picked up until it is closed and opened again.
     """
 
     def op():
         from scripts.sw_connect import SW_TOGGLE_ENABLE_3D_INTERCONNECT, interconnect_document_type
-        from scripts.sw_open_report import component_file_report, summarize_open
+        from scripts.sw_open_report import report_open
 
         sw, _ = connect_solidworks(wait_seconds=1)
         interconnect, load = None, {}
@@ -8102,7 +8104,7 @@ def solidworks_open_document(params: SolidWorksOpenDocumentInput) -> str:
         if Path(params.path).suffix.lower() in {".sldprt", ".sldasm", ".slddrw"}:
             model = activate_source_document(sw, model, params.path)
         summary = _model_summary(model)
-        fields, notes = summarize_open(load, component_file_report(model) if summary.get("type") == 2 else None)
+        fields, notes = report_open(model, summary.get("path"), summary.get("type"), load)
         result = {"status": "warn" if notes else "ok", "document": summary, **fields}
         if notes:
             result["warnings"] = notes
