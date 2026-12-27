@@ -120,6 +120,7 @@ def _load_automation_modules() -> None:
         "new_document": connect.new_document,
         "open_document": connect.open_document,
         "save_document": connect.save_document,
+        "close_all_documents": connect.close_all_documents,
         "close_all_documents_scoped": connect.close_all_documents_scoped,
         "close_documents_by_paths": connect.close_documents_by_paths,
         "extrude_boss": part.extrude_boss,
@@ -3952,13 +3953,14 @@ class SolidWorksCloseDocumentsInput(ActiveDocumentInput):
     """Input for closing SolidWorks documents."""
 
     close_all: bool = Field(default=False, description="Close all documents when true; otherwise close active document.")
-    save_changes: bool = Field(default=False, description="Whether SolidWorks should save changed documents when closing all.")
+    save_changes: bool = Field(default=False,
+        description="Save the documents with unsaved changes to their files before closing them; if one cannot be saved nothing is closed. Without it close_all leaves changed documents open (status incomplete, still_open), and closing the active document drops its changes (discarded_unsaved_changes in the result). Never-saved documents are refused.")
     allowed_document_roots: Optional[list[str]] = Field(default=None, min_length=1, max_length=20,
-        description="With close_all: every open document (including hidden referenced documents) must be saved, unchanged and located under one of these absolute directories, otherwise nothing is closed. Replaces the single-document guard for close_all.")
+        description="With close_all: every open document (including hidden referenced documents) must be saved, unchanged and located under one of these absolute directories, otherwise nothing is closed (save_changes or discard_unsaved_changes allow changed ones). Replaces the single-document guard for close_all.")
     discard_unsaved_changes: bool = Field(default=False,
-        description="With allowed_document_roots or paths: also close documents that carry unsaved changes, discarding them (for example version-conversion flags on hidden referenced documents). Never-saved documents are still refused.")
+        description="With close_all or paths: also close documents that carry unsaved changes, discarding them (for example version-conversion flags on hidden referenced documents). Never-saved documents are still refused.")
     paths: Optional[list[str]] = Field(default=None, min_length=1, max_length=200,
-        description="Close exactly these open documents (absolute paths) and nothing else; refused before closing anything if one is not open or has unsaved changes without discard_unsaved_changes. Not combined with close_all or a single-document guard.")
+        description="Close exactly these open documents (absolute paths) and nothing else; refused before closing anything if one is not open or has unsaved changes without save_changes or discard_unsaved_changes. Not combined with close_all or a single-document guard.")
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
 
 
@@ -8543,14 +8545,19 @@ def solidworks_save_document(params: SolidWorksSaveDocumentInput = SolidWorksSav
     },
 )
 def solidworks_close_documents(params: SolidWorksCloseDocumentsInput = SolidWorksCloseDocumentsInput()) -> str:
-    """Close the active document or all documents in the current SolidWorks session."""
+    """Close the active document or all documents in the current SolidWorks session.
+
+    The result names what was saved, discarded or left open; changes are written only with save_changes=true."""
 
     def op():
+        if params.save_changes and params.discard_unsaved_changes:
+            raise ValueError("save_changes and discard_unsaved_changes exclude each other.")
         if params.paths:
             if params.close_all or params.allowed_document_roots or params.expected_document_path or params.expected_document_title:
                 raise ValueError("paths is not combined with close_all, allowed_document_roots or a single-document guard.")
             sw, _model = connect_solidworks(wait_seconds=1)
-            result = close_documents_by_paths(sw, params.paths, discard_unsaved_changes=params.discard_unsaved_changes)
+            result = close_documents_by_paths(sw, params.paths, discard_unsaved_changes=params.discard_unsaved_changes,
+                                              save_changes=params.save_changes)
             clear_sketch_selection_cache()
             _forget_closed_documents(sw)
             return {"closed": "paths", **result}
@@ -8559,7 +8566,8 @@ def solidworks_close_documents(params: SolidWorksCloseDocumentsInput = SolidWork
                 raise ValueError("close_all with allowed_document_roots does not take a single-document guard.")
             sw, _model = connect_solidworks(wait_seconds=1)
             result = close_all_documents_scoped(sw, params.allowed_document_roots,
-                                                discard_unsaved_changes=params.discard_unsaved_changes)
+                                                discard_unsaved_changes=params.discard_unsaved_changes,
+                                                save_changes=params.save_changes)
             clear_sketch_selection_cache()
             _forget_closed_documents(sw)
             return {"status": "ok", "closed": "all", **result}
@@ -8567,17 +8575,25 @@ def solidworks_close_documents(params: SolidWorksCloseDocumentsInput = SolidWork
         if params.close_all:
             if params.expected_document_path or params.expected_document_title:
                 raise ValueError("A single-document guard cannot authorize close_all. Pass allowed_document_roots or close each expected document separately.")
-            sw.CloseAllDocuments(bool(params.save_changes))
+            result = close_all_documents(sw, save_changes=params.save_changes,
+                                         discard_unsaved_changes=params.discard_unsaved_changes)
             # 文档已关闭，其 ISketch 引用必须立即释放；否则常驻进程会一直持有
             # 已关闭文档的 COM 对象，导致 SolidWorks 侧无法释放文档。
             clear_sketch_selection_cache()
             _forget_closed_documents(sw)
-            return {"status": "ok", "closed": "all", "save_changes": params.save_changes}
+            return {"closed": "all", **result}
         title = get_com_member(model, "GetTitle")
+        changed = bool(get_com_member(model, "GetSaveFlag"))
+        if changed and params.save_changes:
+            if not get_com_member(model, "GetPathName"):
+                raise ValueError(f"{title} has never been saved: save it with solidworks_save_document and a path first.")
+            if not save_document(model):
+                raise RuntimeError(f"The changes of {title} were not saved, the document stays open.")
         sw.CloseDoc(title)
         clear_sketch_selection_cache(model)
         _forget_closed_documents(sw)
-        return {"status": "ok", "closed": title}
+        return {"status": "ok", "closed": title,
+                **({"saved" if params.save_changes else "discarded_unsaved_changes": True} if changed else {})}
 
     return _run_locked(op, params.response_format)
 
