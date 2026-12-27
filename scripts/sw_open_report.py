@@ -22,7 +22,9 @@ SW_DOC_ASSEMBLY = 2
 SW_COMPONENT_SUPPRESSED = 0  # 1 与 4 为轻化，5 为内部 ID 不匹配
 COMPONENT_TIME_BUDGET_S = 5.0
 LISTED = 20
-CLOSE_AND_REOPEN = "close the assembly (solidworks_close_documents with paths) and open it again"
+# 缺少文件时打开的装配体会被标记为已修改，不带 discard_unsaved_changes 的关闭会被拒绝
+CLOSE_AND_REOPEN = ("close the assembly with solidworks_close_documents (paths, discard_unsaved_changes=true: SOLIDWORKS marks it as "
+                    "changed by itself) and open it again")
 
 # 装配体路径 -> 上次真正加载时丢失文件的组件名；文档仍打开时用来说明它没有被重新加载。
 _lost_at_load = {}
@@ -108,7 +110,7 @@ def report_open(model, path, doc_type, load, exists=os.path.isfile, clock=time.m
                          f"{CLOSE_AND_REOPEN}")
         if not_loaded:
             notes.append(f"the assembly was already open and was not reloaded: {len(not_loaded)} component(s) whose files were "
-                         f"missing when it was opened are still not loaded ({_names(not_loaded)}); {CLOSE_AND_REOPEN}")
+                         f"missing when it was opened are still not loaded ({_names(not_loaded)}); save your own changes, if any, then {CLOSE_AND_REOPEN}")
         if report.get("unreadable"):
             notes.append(f"{report['unreadable']} component(s) could not be read")
         if "components_checked" in report and (files_lost or lost_before):
