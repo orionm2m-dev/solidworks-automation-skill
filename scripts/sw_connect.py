@@ -812,12 +812,67 @@ def _normalized_directory(path):
     return os.path.join(os.path.normcase(os.path.abspath(str(path))), "")
 
 
-def close_all_documents_scoped(sw, allowed_document_roots, discard_unsaved_changes=False):
+_CLOSE_ORDER = {".slddrw": 0, ".sldasm": 1}
+
+
+def _close_order(row):
+    return _CLOSE_ORDER.get(os.path.splitext(row["path"])[1].casefold(), 2)
+
+
+def _save_rows(sw, rows):
+    """
+    按零件、装配体、工程图的顺序把列出的文档存回原文件；任何一个失败都在关闭之前抛出异常。
+
+    返回已保存文档的路径列表。
+    """
+    pending = {os.path.normcase(os.path.abspath(row["path"])) for row in rows}
+    documents = {}
+    for document in get_com_member(sw, "GetDocuments") or ():
+        path = str(get_com_member(document, "GetPathName") or "")
+        if path and os.path.normcase(os.path.abspath(path)) in pending:
+            documents[os.path.normcase(os.path.abspath(path))] = document
+    saved, failed = [], []
+    for row in sorted(rows, key=_close_order, reverse=True):
+        document = documents.get(os.path.normcase(os.path.abspath(row["path"])))
+        (saved if document is not None and save_document(document) else failed).append(row["path"])
+    if failed:
+        raise RuntimeError(f"Changes were not saved, nothing was closed: {failed}" + (f" (saved before that: {saved})" if saved else ""))
+    return saved
+
+
+def close_all_documents(sw, save_changes=False, discard_unsaved_changes=False):
+    """
+    关闭进程中的全部文档，不限目录。
+
+    SOLIDWORKS 2026 实测：CloseAllDocuments 的参数是 IncludeUnsaved。False 时有修改的文档仍然打开，
+    方法却返回 True；True 时直接放弃修改，从不保存。因此保存由这里完成，关闭后回读文档列表。
+    默认只关闭没有修改的文档，其余列在 still_open 中，status=incomplete。
+    """
+    if save_changes and discard_unsaved_changes:
+        raise ValueError("save_changes and discard_unsaved_changes exclude each other")
+    rows = list_open_document_rows(sw)
+    untitled = [row["title"] for row in rows if not row["path"]]
+    if untitled and (save_changes or discard_unsaved_changes):
+        raise ValueError(f"Never-saved documents must be saved or closed individually first: {untitled}")
+    dirty = [row for row in rows if row["needs_save"]]
+    saved = _save_rows(sw, dirty) if save_changes else []
+    get_com_member(sw, "CloseAllDocuments", bool(discard_unsaved_changes))
+    still_open = [row["path"] or row["title"] for row in list_open_document_rows(sw)]
+    return {
+        "status": "incomplete" if still_open else "ok",
+        "closed_paths": [row["path"] for row in rows if row["path"] and row["path"] not in still_open],
+        "still_open": still_open,
+        "saved_paths": saved,
+        "discarded_paths": [row["path"] for row in dirty if row["path"] not in still_open] if discard_unsaved_changes else [],
+    }
+
+
+def close_all_documents_scoped(sw, allowed_document_roots, discard_unsaved_changes=False, save_changes=False):
     """
     在显式目录范围内关闭进程中的全部文档。
 
     拒绝条件：范围为空或含相对路径；任一文档从未存盘；任一文档位于范围之外；
-    有未保存修改的文档且 discard_unsaved_changes 为 False。通过后调用
+    有未保存修改的文档且 discard_unsaved_changes 与 save_changes 均为 False。通过后先保存（save_changes），再调用
     CloseAllDocuments(discard_unsaved_changes)，再回读文档列表，必须为空。
     返回被关闭文档的路径列表、数量以及被放弃修改的文档路径。
     """
@@ -832,13 +887,14 @@ def close_all_documents_scoped(sw, allowed_document_roots, discard_unsaved_chang
     if untitled:
         raise ValueError(f"Never-saved documents must be saved or closed individually first: {untitled}")
     dirty = [row["path"] for row in rows if row["needs_save"]]
-    if dirty and not discard_unsaved_changes:
+    if dirty and not discard_unsaved_changes and not save_changes:
         raise ValueError("Documents with unsaved changes must be saved or closed individually first, "
-                         f"or pass discard_unsaved_changes=True: {dirty}")
+                         f"or pass save_changes=True or discard_unsaved_changes=True: {dirty}")
     outside = [row["path"] for row in rows
                if not any(os.path.normcase(os.path.abspath(row["path"])).startswith(prefix) for prefix in prefixes)]
     if outside:
         raise ValueError(f"Open documents outside allowed_document_roots: {outside}")
+    saved = _save_rows(sw, [row for row in rows if row["needs_save"]]) if save_changes else []
     get_com_member(sw, "CloseAllDocuments", bool(discard_unsaved_changes))
     remaining = list_open_document_rows(sw)
     if remaining:
@@ -848,19 +904,17 @@ def close_all_documents_scoped(sw, allowed_document_roots, discard_unsaved_chang
         "closed_count": len(rows),
         "closed_paths": [row["path"] for row in rows],
         "allowed_document_roots": roots,
-        "discarded_paths": dirty,
+        "discarded_paths": [] if save_changes else dirty,
+        **({"saved_paths": saved} if save_changes else {}),
     }
 
 
-_CLOSE_ORDER = {".slddrw": 0, ".sldasm": 1}
-
-
-def close_documents_by_paths(sw, paths, discard_unsaved_changes=False):
+def close_documents_by_paths(sw, paths, discard_unsaved_changes=False, save_changes=False):
     """
     只关闭列出的文档，其余打开的文档不动。
 
     拒绝条件（任何关闭之前）：列表为空、含相对路径或重复；任一列出的文档没有打开；
-    列出的文档有未保存修改且 discard_unsaved_changes 为 False。关闭顺序：工程图、
+    列出的文档有未保存修改且 discard_unsaved_changes 与 save_changes 均为 False。关闭顺序：工程图、
     装配体、零件（被打开装配体引用的零件 CloseDoc 后仍会作为隐藏文档留在进程里）。
     关闭后回读：列出的文档仍在进程中则 status=incomplete 并列出。
     """
@@ -879,10 +933,11 @@ def close_documents_by_paths(sw, paths, discard_unsaved_changes=False):
         raise ValueError(f"Documents are not open in this process: {missing}")
     targets = [by_key[key] for key in keys]
     dirty = [row["path"] for row in targets if row["needs_save"]]
-    if dirty and not discard_unsaved_changes:
-        raise ValueError("Listed documents have unsaved changes; save them first or pass "
+    if dirty and not discard_unsaved_changes and not save_changes:
+        raise ValueError("Listed documents have unsaved changes; save them first or pass save_changes=True or "
                          f"discard_unsaved_changes=True: {dirty}")
-    ordered = sorted(targets, key=lambda row: _CLOSE_ORDER.get(os.path.splitext(row["path"])[1].casefold(), 2))
+    saved = _save_rows(sw, [row for row in targets if row["needs_save"]]) if save_changes else []
+    ordered = sorted(targets, key=_close_order)
     for row in ordered:
         get_com_member(sw, "CloseDoc", row["title"])
     after = {os.path.normcase(os.path.abspath(row["path"])) for row in list_open_document_rows(sw) if row["path"]}
@@ -891,7 +946,8 @@ def close_documents_by_paths(sw, paths, discard_unsaved_changes=False):
         "status": "incomplete" if still_open else "ok",
         "closed_paths": [row["path"] for row in ordered if row["path"] not in still_open],
         "still_open": still_open,
-        "discarded_paths": dirty,
+        "discarded_paths": [] if save_changes else dirty,
+        **({"saved_paths": saved} if save_changes else {}),
         "untouched_count": len(rows) - len(targets),
     }
 
