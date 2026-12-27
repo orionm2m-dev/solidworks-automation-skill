@@ -8101,9 +8101,9 @@ def solidworks_open_document(params: SolidWorksOpenDocumentInput) -> str:
         # 显式打开已加载的原生文件时也必须激活它，后续目标检查才有确定的上下文。
         if Path(params.path).suffix.lower() in {".sldprt", ".sldasm", ".slddrw"}:
             model = activate_source_document(sw, model, params.path)
-        is_assembly = int(get_com_member(model, "GetType")) == 2
-        fields, notes = summarize_open(load, component_file_report(model) if is_assembly else None)
-        result = {"status": "warn" if notes else "ok", "document": _model_summary(model), **fields}
+        summary = _model_summary(model)
+        fields, notes = summarize_open(load, component_file_report(model) if summary.get("type") == 2 else None)
+        result = {"status": "warn" if notes else "ok", "document": summary, **fields}
         if notes:
             result["warnings"] = notes
         if interconnect is not None:
