@@ -256,6 +256,12 @@ def connect_solidworks(*args, **kwargs):
     return result
 
 
+def _forget_closed_documents(sw):
+    """丢弃已关闭文档的加载记录（见 scripts/sw_open_report.py）；打开之前与关闭之后调用。"""
+    from scripts.sw_open_report import forget_closed
+    forget_closed(_selected_process_id, lambda path: get_com_member(sw, "GetOpenDocumentByName", path) is not None)
+
+
 # 单个 SolidWorks 操作的持锁上限。超时意味着上一个操作被模态对话框阻塞，
 # 必须让出控制权给调用方，而不是让整个 server 永久挂起。
 DEFAULT_LOCK_TIMEOUT_SECONDS = 300.0
@@ -8075,10 +8081,10 @@ def solidworks_open_document(params: SolidWorksOpenDocumentInput) -> str:
     For an assembly, components counts all levels: suppressed (not shown, not measured; this alone keeps status "ok") and
     missing_files (not loaded because the file is not on this PC). Missing files and load errors make status "warn" and
     warnings says what to do. already_open: the document was open before this call and was not reloaded; the load codes are
-    then those of its last opening by this tool, and files added since are not picked up until it is closed and opened
-    again (not_loaded names such components). missing_files is null when something else loaded the assembly:
-    suppressed_without_file then lists components that may be lost or suppressed on purpose. components_checked: the check
-    stopped there on its time limit.
+    then those of its last opening by this tool. not_loaded: the files are here now, but an open document does not pick them
+    up until it is closed and opened again. missing_files is null when something else loaded the assembly (another tool, a
+    parent assembly, a user): suppressed_without_file then lists components that may be lost or suppressed on purpose.
+    components_checked: the check stopped there on its time limit.
     """
 
     def op():
@@ -8087,6 +8093,7 @@ def solidworks_open_document(params: SolidWorksOpenDocumentInput) -> str:
 
         sw, _ = connect_solidworks(wait_seconds=1)
         interconnect, load = None, {}
+        _forget_closed_documents(sw)
         if interconnect_document_type(params.path) is not None:
             was_enabled = bool(get_com_member(sw, "GetUserPreferenceToggle", SW_TOGGLE_ENABLE_3D_INTERCONNECT))
             if not was_enabled and not params.enable_3d_interconnect:
@@ -8509,6 +8516,7 @@ def solidworks_close_documents(params: SolidWorksCloseDocumentsInput = SolidWork
             sw, _model = connect_solidworks(wait_seconds=1)
             result = close_documents_by_paths(sw, params.paths, discard_unsaved_changes=params.discard_unsaved_changes)
             clear_sketch_selection_cache()
+            _forget_closed_documents(sw)
             return {"closed": "paths", **result}
         if params.close_all and params.allowed_document_roots:
             if params.expected_document_path or params.expected_document_title:
@@ -8517,6 +8525,7 @@ def solidworks_close_documents(params: SolidWorksCloseDocumentsInput = SolidWork
             result = close_all_documents_scoped(sw, params.allowed_document_roots,
                                                 discard_unsaved_changes=params.discard_unsaved_changes)
             clear_sketch_selection_cache()
+            _forget_closed_documents(sw)
             return {"status": "ok", "closed": "all", **result}
         sw, model = _active_model_required(params)
         if params.close_all:
@@ -8526,10 +8535,12 @@ def solidworks_close_documents(params: SolidWorksCloseDocumentsInput = SolidWork
             # 文档已关闭，其 ISketch 引用必须立即释放；否则常驻进程会一直持有
             # 已关闭文档的 COM 对象，导致 SolidWorks 侧无法释放文档。
             clear_sketch_selection_cache()
+            _forget_closed_documents(sw)
             return {"status": "ok", "closed": "all", "save_changes": params.save_changes}
         title = get_com_member(model, "GetTitle")
         sw.CloseDoc(title)
         clear_sketch_selection_cache(model)
+        _forget_closed_documents(sw)
         return {"status": "ok", "closed": title}
 
     return _run_locked(op, params.response_format)

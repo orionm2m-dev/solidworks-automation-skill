@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 import uuid
 from pathlib import Path
@@ -113,7 +114,6 @@ class DocumentTargetTests(unittest.TestCase):
         sw.CloseAllDocuments.assert_not_called()
 
     def test_explicit_native_open_activates_requested_document(self):
-        import tempfile
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "part.sldprt"
             path.touch()
@@ -129,7 +129,6 @@ class DocumentTargetTests(unittest.TestCase):
 
     def test_open_with_a_lost_component_file_answers_warn(self):
         """OpenDoc6 returns the assembly together with error 2: the tool must pass the code on and name the component."""
-        import tempfile
         with tempfile.TemporaryDirectory() as directory:
             top, lost = Path(directory) / "top.SLDASM", str(Path(directory) / "bolt.SLDPRT")
             top.touch()
@@ -149,6 +148,26 @@ class DocumentTargetTests(unittest.TestCase):
         self.assertEqual(result["status"], "warn")
         self.assertEqual(result["components"]["missing"], [{"name": "bolt-1", "path": lost}])
         self.assertIn("bolt-1", result["warnings"][0])
+
+    def test_opening_and_closing_drop_the_records_of_closed_documents(self):
+        """A record must not outlive its document: something else may load the file again in between."""
+        from scripts import sw_open_report
+        for call in (lambda path: server.solidworks_open_document(server.SolidWorksOpenDocumentInput(path=path)),
+                     lambda path: server.solidworks_close_documents(server.SolidWorksCloseDocumentsInput(paths=[path]))):
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "part.SLDPRT"
+                path.touch()
+                sw = SimpleNamespace(GetOpenDocumentByName=lambda name: object() if name == "open" else None)
+                records = {"open": [0, 0, set()], "closed": [2, 0, {"bolt"}]}
+                with patch.object(server, "_load_automation_modules"), patch.object(server, "_coinitialize"), \
+                     patch.object(server, "_selected_process_id", 7), patch.dict(sw_open_report._loaded, {7: records}, clear=True), \
+                     patch.object(server, "connect_solidworks", return_value=(sw, None), create=True), \
+                     patch.object(server, "open_document", return_value=object(), create=True), \
+                     patch.object(server, "close_documents_by_paths", return_value={"status": "ok"}, create=True), \
+                     patch.object(server, "activate_source_document", return_value=object(), create=True), \
+                     patch.object(server, "_model_summary", return_value={"path": "", "type": 1}):
+                    self.assertEqual(json.loads(call(str(path)))["status"], "ok")
+                self.assertEqual(list(records), ["open"])
 
     def test_no_cad_operations_skip_desktop_lock(self):
         with patch.object(server, "_coinitialize"), patch.object(server, "solidworks_operation_lock") as lock:
