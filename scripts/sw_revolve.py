@@ -54,26 +54,18 @@ def axis_segment(axis, vertices, axis_points=None, margin=0.005):
     raise ValueError(f"unknown axis {axis!r}")
 
 
-def snap_to_axis(vertices, p1, p2, tolerance=AXIS_SNAP_M):
+def _axis_chains(vertices, along, on_axis):
     """
-    @brief 轮廓中沿旋转轴的直线边：两端离轴不超过 tolerance 时精确移到轴上，圆弧的 bulge 不变。
-        坐标取三四位小数时，斜轴上的边会偏离轴线：偏到另一侧则旋转失败，偏在同侧则留下看不见的微孔。
-        SOLIDWORKS 2026 实测：只以一个点碰到轴的轮廓、以及在轴上折返的轮廓都无法旋转，因此
-        单独靠近轴的顶点、尖端之前的采样点保持原样；沿轴折返的几段边中只移动最长的一段。
-    @return (vertices, moved)，moved 为 [(顶点序号, 移动距离)]，只含移动超过 1 nm 的顶点。
+    @brief 轮廓中连续、同向、两端都属于 on_axis 的直线边。
+    @param along 各顶点沿轴的位置；短于 1 µm 的边不算。
+    @return [(顶点序号列表, 起止位置的小值, 大值)]
     """
-    (x1, y1), (x2, y2) = p1, p2
-    length = math.hypot(x2 - x1, y2 - y1)
-    ux, uy = (x2 - x1) / length, (y2 - y1) / length
     count = len(vertices)
-    along = [(x - x1) * ux + (y - y1) * uy for x, y, _bulge in vertices]
-    away = [abs(ux * (y - y1) - uy * (x - x1)) for x, y, _bulge in vertices]
 
     def direction(index):
-        """@brief 第 index 条边沿轴的方向 ±1；不在轴上、是圆弧或短于 1 µm 时为 0。"""
         following = (index + 1) % count
         step = along[following] - along[index]
-        if vertices[index][2] or max(away[index], away[following]) > tolerance or abs(step) < 1e-6:
+        if vertices[index][2] or index not in on_axis or following not in on_axis or abs(step) < 1e-6:
             return 0
         return 1 if step > 0 else -1
 
@@ -84,14 +76,46 @@ def snap_to_axis(vertices, p1, p2, tolerance=AXIS_SNAP_M):
             chain = [index]
             while directions[chain[-1]] == directions[index]:
                 chain.append((chain[-1] + 1) % count)
-            chains.append(chain)
-    on_axis = set()
-    for chain in sorted(chains, key=lambda item: -abs(along[item[-1]] - along[item[0]])):
-        if on_axis.isdisjoint(chain):
-            on_axis.update(chain)
+            chains.append((chain, *sorted((along[chain[0]], along[chain[-1]]))))
+    return chains
+
+
+def _apart(chain, others):
+    return all(chain[1] > other[2] + 1e-6 or chain[2] < other[1] - 1e-6 for other in others)
+
+
+def snap_to_axis(vertices, p1, p2, tolerance=AXIS_SNAP_M):
+    """
+    @brief 轮廓中沿旋转轴的直线边：两端离轴不超过 tolerance 时精确移到轴上，圆弧的 bulge 不变。
+        坐标取三四位小数时，斜轴上的边会偏离轴线：偏到另一侧则旋转失败，偏在同侧则留下看不见的微孔。
+        SOLIDWORKS 2026 实测：只以一个点碰到轴的轮廓、以及在轴上折返的轮廓都无法旋转，因此
+        单独靠近轴的顶点、尖端之前的采样点保持原样；在轴上会互相重叠或相接的几段边中只移动最长的一段，
+        已经精确在轴上的边优先。移动后若轮廓仍在轴上重叠，或出现短于 1 µm 的边，则全部保持原样。
+    @return (vertices, moved)，moved 为 [(顶点序号, 移动距离)]，只含移动超过 1 nm 的顶点。
+    """
+    (x1, y1), (x2, y2) = p1, p2
+    length = math.hypot(x2 - x1, y2 - y1)
+    ux, uy = (x2 - x1) / length, (y2 - y1) / length
+    along = [(x - x1) * ux + (y - y1) * uy for x, y, _bulge in vertices]
+    away = [abs(ux * (y - y1) - uy * (x - x1)) for x, y, _bulge in vertices]
+    exact = {index for index, distance in enumerate(away) if distance <= 1e-9}
+
+    accepted = []
+    near = {index for index, distance in enumerate(away) if distance <= tolerance}
+    if len(near) == len(vertices):
+        return list(vertices), []
+    for chain in sorted(_axis_chains(vertices, along, near), key=lambda item: (not exact.issuperset(item[0]), item[1] - item[2])):
+        if _apart(chain, accepted):
+            accepted.append(chain)
+    on_axis = {index for chain in accepted for index in chain[0]}
     result = [(x1 + along[index] * ux, y1 + along[index] * uy, bulge) if index in on_axis else (x, y, bulge)
               for index, (x, y, bulge) in enumerate(vertices)]
-    return result, [(index, away[index]) for index in sorted(on_axis) if away[index] > 1e-9]
+
+    final = _axis_chains(vertices, along, on_axis | exact)
+    if (any(not _apart(chain, final[:index]) for index, chain in enumerate(final))
+            or any(math.hypot(x - result[index - 1][0], y - result[index - 1][1]) < 1e-6 for index, (x, y, _bulge) in enumerate(result))):
+        return list(vertices), []
+    return result, [(index, away[index]) for index in sorted(on_axis - exact)]
 
 
 def check_profile_side(vertices, p1, p2, tolerance=1e-7):
