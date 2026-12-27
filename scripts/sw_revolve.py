@@ -8,6 +8,8 @@ try:
 except ImportError:
     from sw_part import _ensure_sketch_selected, profile_arc_center
 
+AXIS_SNAP_M = 2e-6  # 比坐标取三位小数（轮廓点与轴点各 0.0005 mm）的误差略大
+
 
 def arc_points(x1, y1, x2, y2, bulge, samples=16):
     """@brief 弧段上的采样点（含端点），bulge = tan(θ/4)，>0 逆时针。"""
@@ -50,6 +52,32 @@ def axis_segment(axis, vertices, axis_points=None, margin=0.005):
             raise ValueError("axis_points_mm must be two different points")
         return (float(x1), float(y1)), (float(x2), float(y2))
     raise ValueError(f"unknown axis {axis!r}")
+
+
+def snap_to_axis(vertices, p1, p2, tolerance=AXIS_SNAP_M):
+    """
+    @brief 把离旋转轴不超过 tolerance 的轮廓顶点精确移到轴上，圆弧的 bulge 不变。
+        坐标取三四位小数时，斜轴上的顶点会偏离轴线：偏到另一侧则旋转失败，偏在同侧则留下看不见的微孔。
+    @return (vertices, moved)，moved 为 [(顶点序号, 移动距离)]，只含移动超过 1 nm 的顶点。
+    @raise ValueError 相邻两个顶点移到轴上后重合。
+    """
+    (x1, y1), (x2, y2) = p1, p2
+    length = math.hypot(x2 - x1, y2 - y1)
+    ux, uy = (x2 - x1) / length, (y2 - y1) / length
+    result, moved = [], []
+    for index, (x, y, bulge) in enumerate(vertices):
+        distance = abs(ux * (y - y1) - uy * (x - x1))
+        if distance <= tolerance:
+            along = (x - x1) * ux + (y - y1) * uy
+            x, y = x1 + along * ux, y1 + along * uy
+            if distance > 1e-9:
+                moved.append((index, distance))
+        result.append((x, y, bulge))
+    for index, (x, y, _bulge) in enumerate(result):
+        nx, ny, _next = result[(index + 1) % len(result)]
+        if moved and math.hypot(nx - x, ny - y) < 1e-6:
+            raise ValueError(f"profile_points_mm[{index}] and the next vertex are the same point of the revolve axis; remove one of them")
+    return result, moved
 
 
 def check_profile_side(vertices, p1, p2, tolerance=1e-7):

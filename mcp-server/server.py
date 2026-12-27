@@ -7543,16 +7543,20 @@ def solidworks_sketch_and_revolve(params: SolidWorksSketchAndRevolveInput) -> st
     feature_box_mm is the box of the faces this feature created, each limited to the solid swept by the profile,
     so faces merged with earlier geometry do not widen it; body_box_mm is the box of the body holding the feature.
     Below 360 degrees direction_check tells whether those faces lie on the side the rule predicts.
+    Profile points within 0.002 mm of the axis are moved exactly onto it (moved_to_axis lists them): rounded coordinates
+    would otherwise leave a hairline hole or make the revolve fail.
     """
 
     def op():
-        from scripts.sw_revolve import axis_segment, check_profile_side, revolve_feature, revolve_feature_box, sweep_box
+        from scripts.sw_revolve import (axis_segment, check_profile_side, revolve_feature, revolve_feature_box, snap_to_axis,
+                                        sweep_box)
         sw, model = _active_part_required(params)
         profile = _profile_vertices_m(params.profile_points_mm)
         axis_points = [(p[0] / 1000.0, p[1] / 1000.0) for p in params.axis_points_mm] if params.axis_points_mm else None
         p1, p2 = axis_segment(params.axis, profile, axis_points)
         if params.reverse_direction:
             p1, p2 = p2, p1
+        profile, moved = snap_to_axis(profile, p1, p2)
         check_profile_side(profile, p1, p2)
         with sketch(model, params.plane_name) as sketch_ref, _exact_sketch_entry(model):
             sketch_profile(model, profile)
@@ -7585,6 +7589,9 @@ def solidworks_sketch_and_revolve(params: SolidWorksSketchAndRevolveInput) -> st
         }
         if params.reverse_direction:
             result["reverse_direction"] = True
+        if moved:
+            result["moved_to_axis"] = {"profile_points": [index for index, _shift in moved],
+                                       "max_shift_mm": round(max(shift for _index, shift in moved) * 1000.0, 6)}
         if not params.merge and not params.cut:
             result["merged"] = False
         if params.color:
