@@ -3,7 +3,7 @@ import math
 
 import pytest
 
-from scripts.sw_render_view import _validate, view_rotation_data
+from scripts.sw_render_view import _validate, is_blank, view_rotation_data
 
 
 def test_front_view_is_identity():
@@ -58,3 +58,15 @@ def test_validate_rejects_bad_values(tmp_path, kwargs):
     with pytest.raises(ValueError):
         _validate(str(tmp_path / "new.png"), args["width"], args["height"], args["zoom_box_mm"],
                   args["background_rgb"], args["display_mode"])
+
+
+@pytest.mark.parametrize("suffix", [".png", ".bmp"])
+def test_blank_picture_is_told_from_one_with_a_single_drawn_pixel(tmp_path, suffix):
+    image_module = pytest.importorskip("PIL.Image")
+    image = image_module.new("RGB", (640, 480), (255, 255, 255))
+    image.save(tmp_path / f"blank{suffix}")
+    image.putpixel((320, 240), (254, 255, 255))
+    image.save(tmp_path / f"drawn{suffix}")
+    assert is_blank(tmp_path / f"blank{suffix}") is True
+    assert is_blank(tmp_path / f"drawn{suffix}") is False
+    assert is_blank(tmp_path / "absent.png") is None

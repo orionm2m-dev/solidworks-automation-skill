@@ -874,3 +874,18 @@ def test_fit_requested_but_not_satisfied():
     result = sw_measure.check_tolerance_fit(shaft_mm=10.05, hole_mm=10.0, fit="clearance")
 
     assert result["fit_satisfied"] is False
+
+
+def test_a_zero_box_is_reported_as_nothing_to_measure():
+    """All components without their files: SOLIDWORKS answers zeros, which must not look like a measured size."""
+    empty_assembly = FakeBoxAssembly([FakeBoxComponent("lost-1", box_m=None, suppression=0)], box_m=(0, 0, 0, 0, 0, 0))
+    for model in (empty_assembly, FakeBodyPart(None, box_m=[0.0] * 6)):
+        result = sw_measure.collect_bounding_box(model)
+        assert result["size_mm"] is None and result["min_corner_mm"] is None
+        assert (result["exact"], len(result["errors"])) == (False, 1) and "nothing to measure" in result["errors"][0]
+        assert ("missing" in result["errors"][0]) == (model is empty_assembly)
+
+
+def test_a_flat_box_is_still_a_measurement():
+    result = sw_measure.collect_bounding_box(FakeBodyPart(None, box_m=[0.0, 0.0, 0.0, 0.01, 0.02, 0.0]))
+    assert result["size_mm"] == pytest.approx([10.0, 20.0, 0.0]) and result["errors"] == []

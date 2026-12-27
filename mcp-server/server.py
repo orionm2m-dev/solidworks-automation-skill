@@ -8069,13 +8069,19 @@ def design_spec_build(params: DesignSpecBuildInput) -> str:
     },
 )
 def solidworks_open_document(params: SolidWorksOpenDocumentInput) -> str:
-    """Open a SolidWorks document by absolute path and make it available for later MCP tools."""
+    """Open a SolidWorks document by absolute path and make it available for later MCP tools.
+
+    load_warnings / load_errors name what SOLIDWORKS reported although the document opened (read-only, needs rebuild...).
+    For an assembly, components counts all levels: suppressed ones and those whose file is not on this PC. Such
+    components are not shown and not measured, so status is then "warn" and warnings says what to do.
+    """
 
     def op():
         from scripts.sw_connect import SW_TOGGLE_ENABLE_3D_INTERCONNECT, interconnect_document_type
+        from scripts.sw_open_report import component_file_report, summarize_open
 
         sw, _ = connect_solidworks(wait_seconds=1)
-        interconnect = None
+        interconnect, load = None, {}
         if interconnect_document_type(params.path) is not None:
             was_enabled = bool(get_com_member(sw, "GetUserPreferenceToggle", SW_TOGGLE_ENABLE_3D_INTERCONNECT))
             if not was_enabled and not params.enable_3d_interconnect:
@@ -8090,11 +8096,16 @@ def solidworks_open_document(params: SolidWorksOpenDocumentInput) -> str:
             read_only=params.read_only,
             silent=params.silent,
             raise_on_error=True,
+            load_report=load,
         )
         # 显式打开已加载的原生文件时也必须激活它，后续目标检查才有确定的上下文。
         if Path(params.path).suffix.lower() in {".sldprt", ".sldasm", ".slddrw"}:
             model = activate_source_document(sw, model, params.path)
-        result = {"status": "ok", "document": _model_summary(model)}
+        is_assembly = int(get_com_member(model, "GetType")) == 2
+        fields, notes = summarize_open(load, component_file_report(model) if is_assembly else None)
+        result = {"status": "warn" if notes else "ok", "document": _model_summary(model), **fields}
+        if notes:
+            result["warnings"] = notes
         if interconnect is not None:
             result["three_d_interconnect"] = interconnect
         return result
