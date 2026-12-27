@@ -833,25 +833,33 @@ def _is_visible(row):
         return False
 
 
-def _referenced_keys(rows):
-    """这些文档直接与间接引用的全部文件，路径取内存中的实际路径。隐藏的零件可能有几百个，不逐个查询。"""
+def _referenced_keys(rows, traverse=True):
+    """这些文档引用的全部文件（traverse=False 时只取直接引用），路径取内存中的实际路径。隐藏的零件可能有几百个，不逐个查询。"""
     keys = set()
     for row in rows:
         if not row["path"].casefold().endswith(".sldprt") or _is_visible(row):
-            pairs = list(get_com_member(row["document"], "GetDependencies2", True, False, False) or [])
+            pairs = list(get_com_member(row["document"], "GetDependencies2", traverse, False, False) or [])
             keys.update(_path_key(str(path)) for path in pairs[1::2])
     return keys
 
 
-def _held_keys(rows, wanted):
-    """wanted 中由这些文档留在内存里的文件。压缩的零部件仍列在引用中，但不使文件留在内存（SOLIDWORKS 2026 实测）。"""
+def _held_keys(holders, rows, wanted):
+    """
+    wanted 中由 holders 留在内存里的文件。压缩的零部件仍列在引用中，但不使文件留在内存（SOLIDWORKS 2026 实测），
+    所以装配体按零部件的压缩状态判断；工程图只算直接引用，更深的按它引用的、已载入的装配体判断。
+    """
     held = set()
-    for row in rows:
+    for row in holders:
         named = _referenced_keys([row]) & wanted
-        if named and int(get_com_member(row["document"], "GetType")) == 2:
+        kind = int(get_com_member(row["document"], "GetType")) if named else 0
+        if kind == 2:
             components = get_com_member(row["document"], "GetComponents", False) or ()
             named &= {_path_key(str(get_com_member(item, "GetPathName"))) for item in components
                       if int(get_com_member(item, "GetSuppression2")) != 0}
+        elif kind == 3:
+            direct = _referenced_keys([row], traverse=False)
+            assemblies = [item for item in rows if item["path"].casefold().endswith(".sldasm") and _path_key(item["path"]) in direct]
+            named = (named & direct) | _held_keys(assemblies, rows, named)
         held |= named
     return held
 
@@ -870,16 +878,17 @@ def _unloaded_with(rows, targets):
         return []
     leaving = _referenced_keys(targets) & {_path_key(row["path"]) for row in changed}
     if leaving:
-        leaving -= _held_keys([row for row, visible in others if visible], leaving)
+        leaving -= _held_keys([row for row, visible in others if visible], rows, leaving)
     return [row["path"] for row in changed if _path_key(row["path"]) in leaving]
 
 
-def _refuse_unloading(paths, save_changes=False, saved=()):
-    discard = ("save the documents you need with solidworks_save_document and close with discard_unsaved_changes=True, which drops "
-               "the changes of every document it closes" if save_changes else "pass discard_unsaved_changes=True")
+def _refuse_unloading(paths, save_changes=False, saved=(), also_dropped=()):
+    discard = ("save the documents you need with solidworks_save_document and close with" if save_changes else "pass")
     raise ValueError("Hidden documents with unsaved changes would be unloaded too and their changes lost, nothing was closed: "
                      f"{paths}. Save them with paths=[...] and save_changes=True (a name with ^ is stored in its assembly: "
-                     f"save that assembly), or {discard}" + (f"; already saved: {list(saved)}" if saved else ""))
+                     f"save that assembly), or {discard} discard_unsaved_changes=True, which drops the changes of every document it "
+                     "closes" + (f", here also {list(also_dropped)}" if also_dropped else "")
+                     + (f"; already saved: {list(saved)}" if saved else ""))
 
 
 def _lost(before, after):
@@ -891,14 +900,19 @@ def _lost(before, after):
 def _mark_changed(before, after):
     """
     关闭窗口后仍在内存中的文档：恢复被 CloseDoc 清除的“已修改”标记，否则以后保存时会漏掉它。
-    返回仍带有未保存修改的文档路径。
+    返回 (仍带有未保存修改的文档路径, 说明列表)；此时已有文档关闭，所以这里的错误只写入说明，不抛出。
     """
     changed = {_path_key(row["path"]) for row in before if row["needs_save"] and row["path"]}
     kept = [row for row in after if row["path"] and _path_key(row["path"]) in changed]
+    notes = []
     for row in kept:
-        if not row["needs_save"]:
-            get_com_member(row["document"], "SetSaveFlag")
-    return [row["path"] for row in kept]
+        try:
+            if not row["needs_save"]:
+                get_com_member(row["document"], "SetSaveFlag")
+        except Exception as exc:
+            notes.append(f"{row['path']} could not be marked as unsaved again ({exc}): open it and save it, "
+                         "a later close will not notice its changes")
+    return [row["path"] for row in kept], notes
 
 
 def _save_changed(sw, targets):
@@ -932,21 +946,28 @@ def _save_changed(sw, targets):
                 saved.append(row["path"])
 
 
+def _stored_in(path, targets):
+    """虚拟零部件“名称^装配体”保存在其装配体文件中；该装配体是否在 targets 内。"""
+    name = os.path.splitext(os.path.basename(path))[0].casefold()
+    owners = {os.path.splitext(os.path.basename(row["path"]))[0].casefold() for row in targets}
+    return "^" in name and name.rsplit("^", 1)[1] in owners
+
+
 def _save_before_closing(sw, rows, targets):
     """
     保存 targets 中的修改；会随之卸载的隐藏文档若有修改，则在关闭之前拒绝。
-    保存可能使其他文档变为已修改，所以保存后再检查一次。返回 (已保存路径, 最新的文档列表)。
+    保存装配体也会保存其虚拟零部件，还可能使其他文档变为已修改，所以保存后再检查一次。
+    返回 (已保存路径, 最新的文档列表)。
     """
-    unloaded = _unloaded_with(rows, targets)
+    unloaded = [path for path in _unloaded_with(rows, targets) if not _stored_in(path, targets)]
     if unloaded:
         _refuse_unloading(unloaded, save_changes=True)
     keys = {_path_key(row["path"]) for row in targets if row["path"]}
     saved = _save_changed(sw, targets)
-    if saved:
-        rows = list_open_document_rows(sw)
-        unloaded = _unloaded_with(rows, [row for row in rows if row["path"] and _path_key(row["path"]) in keys])
-        if unloaded:
-            _refuse_unloading(unloaded, save_changes=True, saved=saved)
+    rows = list_open_document_rows(sw)
+    unloaded = _unloaded_with(rows, [row for row in rows if row["path"] and _path_key(row["path"]) in keys])
+    if unloaded:
+        _refuse_unloading(unloaded, save_changes=True, saved=saved)
     return saved, rows
 
 
@@ -989,9 +1010,9 @@ def close_document(sw, document, save_changes=False):
     if saved:
         result["saved"] = True
     elif changed and left:
-        _mark_changed([row for row in rows if same(row)], left)
         notes.append("only the window is closed: another open document still uses this one and its unsaved changes stay in memory; "
                      "save them with paths=[...] and save_changes=True, they are lost when the other document is closed")
+        notes.extend(_mark_changed([row for row in rows if same(row)], left)[1])
     elif changed:
         result["discarded_unsaved_changes"] = True
     lost = _lost([row for row in rows if not same(row)], after)
@@ -1020,7 +1041,7 @@ def close_all_documents(sw, discard_unsaved_changes=False):
     elif dirty:
         unloaded = _unloaded_with(rows, [row for row in rows if not row["needs_save"]])
         if unloaded:
-            _refuse_unloading(unloaded)
+            _refuse_unloading(unloaded, also_dropped=[row["path"] or row["title"] for row in dirty if row["path"] not in unloaded])
     get_com_member(sw, "CloseAllDocuments", bool(discard_unsaved_changes))
     after = list_open_document_rows(sw)
     still_open, lost = [row["path"] or row["title"] for row in after], _lost(rows, after)
@@ -1128,7 +1149,12 @@ def close_documents_by_paths(sw, paths, discard_unsaved_changes=False, save_chan
     still_open = [row["path"] for row in ordered if _path_key(row["path"]) in remaining]
     lost = _lost(rows, after)
     unasked = bool(lost) and not discard_unsaved_changes
-    in_memory = _mark_changed([row for row in rows if row["path"] and _path_key(row["path"]) in keys], after)
+    in_memory, notes = _mark_changed([row for row in rows if row["path"] and _path_key(row["path"]) in keys], after)
+    if in_memory:
+        notes.insert(0, "changes_in_memory: another open document still uses these, so their changes were not discarded; they are marked "
+                        "as unsaved, a later save that includes them writes the changes and closing the other document loses them")
+    if unasked:
+        notes.append(_LOST_NOTE)
     return {
         "status": "incomplete" if still_open else "warn" if unasked else "ok",
         "closed_paths": [row["path"] for row in ordered if row["path"] not in still_open],
@@ -1137,7 +1163,7 @@ def close_documents_by_paths(sw, paths, discard_unsaved_changes=False, save_chan
         **({"changes_in_memory": in_memory} if in_memory else {}),
         **({"saved_paths": saved} if save_changes else {}),
         **({"errors": errors} if errors else {}),
-        **({"warnings": [_LOST_NOTE]} if unasked else {}),
+        **({"warnings": notes} if notes else {}),
         "untouched_count": sum(not row["path"] or _path_key(row["path"]) not in keys for row in after),
     }
 

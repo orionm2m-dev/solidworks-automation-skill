@@ -34,7 +34,7 @@ class Document:
         self.changed = True
 
     def GetType(self):
-        return 2 if self.path.endswith(".SLDASM") or self.uses else 1
+        return 3 if self.path.endswith(".SLDDRW") else 2 if self.path.endswith(".SLDASM") or self.uses else 1
 
     def GetComponents(self, top_level_only):
         assert top_level_only is False
@@ -42,8 +42,9 @@ class Document:
                 for path in self.uses]
 
     def GetDependencies2(self, traverse, search, read_only):
-        assert (traverse, search, read_only) == (True, False, False)
-        return tuple(item for path in self.uses for item in (ntpath.basename(path), path)) or None
+        assert (search, read_only) == (False, False)
+        uses = self.uses if traverse else self.uses[:1]       # первой в поддельном чертеже стоит модель его вида
+        return tuple(item for path in uses for item in (ntpath.basename(path), path)) or None
 
 
 class SolidWorks:
@@ -220,7 +221,7 @@ def test_listed_documents_take_hidden_changes_only_with_consent(session):
     documents = lambda: (Document(TOP, uses=(PART,)), Document(PART, changed=True, shown=False))
     for option in ({}, {"save_changes": True}):
         sw = session(*documents())
-        advice = "save the documents you need with solidworks_save_document" if option else "or pass discard_unsaved_changes=True$"
+        advice = "save the documents you need with solidworks_save_document" if option else "or pass discard_unsaved_changes=True, which drops"
         with pytest.raises(ValueError, match=f"nothing was closed.*p.SLDPRT.*{advice}"):
             close(paths=[TOP], **option)
         assert sw.log == []
@@ -255,7 +256,7 @@ def test_discarded_change_that_stays_in_memory_is_not_called_discarded(session):
     session(Document(PART, changed=True), Document(TOP, uses=(PART,)))
     result = close(paths=[PART], discard_unsaved_changes=True)
     assert result["status"] == "incomplete" and result["still_open"] == result["changes_in_memory"] == [PART]
-    assert result["discarded_paths"] == []
+    assert result["discarded_paths"] == [] and "were not discarded" in result["warnings"][0]
 
 
 def test_same_name_part_and_assembly_are_told_apart(session):
@@ -339,3 +340,57 @@ def test_error_while_closing_does_not_hide_what_was_done(session, monkeypatch):
     result = close(paths=[TOP, PART], save_changes=True)
     assert result["status"] == "incomplete" and result["closed_paths"] == [TOP] and result["still_open"] == [PART]
     assert result["saved_paths"] == [PART, TOP] and "rejected" in result["errors"][0]
+
+
+def test_mark_that_cannot_be_restored_does_not_hide_the_answer(session, monkeypatch):
+    def busy(_document):
+        raise RuntimeError("Call was rejected by callee")
+    monkeypatch.setattr(Document, "SetSaveFlag", busy)
+    documents = lambda: (Document(PART, changed=True), Document(OTHER, uses=(PART,)), Document(TOP, changed=True))
+    session(*documents())
+    result = close(paths=[TOP, PART], discard_unsaved_changes=True)
+    assert result["closed_paths"] == result["discarded_paths"] == [TOP] and result["changes_in_memory"] == [PART]
+    assert "could not be marked as unsaved again (Call was rejected" in result["warnings"][1]
+    session(*documents())
+    result = close()
+    assert result["status"] == "warn" and result["still_loaded"] and "could not be marked" in result["warnings"][1]
+
+
+@pytest.mark.parametrize(("suppressed", "refused"), [((), False), ((PART,), True)])
+def test_drawing_holds_a_part_only_through_its_loaded_assembly(session, suppressed, refused):
+    sw = session(Document(TOP, uses=(PART,)), Document(DRW, uses=(OTHER, PART), suppressed=suppressed),
+                 Document(OTHER, uses=(PART,), shown=False, suppressed=suppressed), Document(PART, changed=True, shown=False))
+    if refused:
+        with pytest.raises(ValueError, match="nothing was closed.*p.SLDPRT"):
+            close(paths=[TOP])
+        assert sw.log == []
+    else:
+        assert close(paths=[TOP])["discarded_paths"] == [] and paths(sw) == [DRW, OTHER, PART]
+
+
+def test_drawing_holds_the_part_it_shows(session):
+    sw = session(Document(TOP, uses=(PART,)), Document(DRW, uses=(PART,)), Document(PART, changed=True, shown=False))
+    assert close(paths=[TOP])["status"] == "ok" and paths(sw) == [DRW, PART]
+
+
+def test_refusal_names_everything_that_discarding_would_drop(session):
+    session(Document(TOP, uses=(PART,)), Document(PART, changed=True, shown=False), Document(OTHER, changed=True))
+    with pytest.raises(ValueError, match="drops the changes of every document it closes, here also .*other.SLDASM"):
+        close(close_all=True)
+
+
+@pytest.mark.parametrize("request_", [{}, {"paths": [TOP]}])
+def test_virtual_part_is_saved_with_its_assembly(session, monkeypatch, request_):
+    virtual = r"C:\temp\Copy of p^top.SLDPRT"
+    sw = session(Document(TOP, changed=True, uses=(virtual,)), Document(virtual, changed=True, shown=False))
+    plain = sw.save
+
+    def save(document):
+        sw.documents[1].changed = False          # замер: сохранение сборки снимает пометку виртуальной детали
+        return plain(document)
+
+    monkeypatch.setattr(sw_connect, "save_document", save)
+    assert close(save_changes=True, **request_)["status"] == "ok" and sw.documents == []
+    sw = session(Document(TOP, changed=True, uses=(virtual,)), Document(virtual, changed=True, shown=False))
+    with pytest.raises(ValueError, match="nothing was closed.*already saved: .*top.SLDASM"):
+        close(save_changes=True, **request_)     # пометка осталась и после сохранения сборки
