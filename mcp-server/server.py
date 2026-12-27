@@ -8560,7 +8560,7 @@ def solidworks_close_documents(params: SolidWorksCloseDocumentsInput = SolidWork
     """Close the active document or all documents in the current SolidWorks session.
 
     The result names what was saved, discarded or left open; changes are written only with save_changes=true.
-    status "incomplete" lists documents that stay loaded (still_open); status "warn" explains lost or unmarked changes."""
+    status "incomplete" lists documents that stay loaded (still_open); status "warn" explains changes that were lost or stay in memory only."""
 
     def op():
         if params.save_changes and params.discard_unsaved_changes:

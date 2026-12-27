@@ -118,3 +118,23 @@ def test_longest_edge_wins_and_separate_edges_are_moved_together():
     assert [index for index, _shift in moved] == [0, 3, 4, 7]
     split = verts([[0.0004, 0], [5, 0], [5, 9], [0.0004, 9], [0.0005, 6], [0.0006, 3]])  # сторона из трёх отрезков
     assert [index for index, _shift in snap_to_axis(split, (0.0, 0.009), (0.0, 0.0))[1]] == [0, 3, 4, 5]
+
+
+def test_arc_starting_on_the_axis_keeps_its_bulge():
+    dome = verts([[0.0004, 10, -0.4142], [10, 0], [0.0003, 0]])
+    moved, points = snap_to_axis(dome, (0, 0), (0, 0.01))
+    assert [index for index, _shift in points] == [0, 2] and moved[0][2] == dome[0][2]
+
+
+@pytest.mark.parametrize("degrees", [15, 37, 52, 71])
+def test_sphere_of_one_arc_on_a_slanted_axis(degrees):
+    """Все три точки лежат у оси, но контур — полная окружность: ребро оси ставится на ось."""
+    ux, uy = math.cos(math.radians(degrees)), math.sin(math.radians(degrees))
+    point = lambda along: (round(3 + along * ux, 3), round(5 + along * uy, 3))
+    a, c, b = point(-10), point(1), point(10)
+    for bulge in (1.0, -1.0):
+        sphere = verts([a, c, (*b, bulge)])
+        moved, _points = snap_to_axis(sphere, sphere[0][:2], sphere[2][:2])
+        check_profile_side(moved, sphere[0][:2], sphere[2][:2])
+        (x1, y1), (x2, y2), (x, y) = sphere[0][:2], sphere[2][:2], moved[1][:2]
+        assert abs((x2 - x1) * (y - y1) - (y2 - y1) * (x - x1)) / math.hypot(x2 - x1, y2 - y1) < 1e-12 and moved[2][2] == bulge

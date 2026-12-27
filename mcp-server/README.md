@@ -424,7 +424,7 @@ claude mcp add --scope user solidworks -- python C:\path\to\solidworks-automatio
 | `solidworks_list_circular_edges` | 只读列出零件圆形边的圆心、轴向与直径（毫米），导入实体同样可用 | 否 |
 | `solidworks_add_thread_feature` | 按圆心与直径定位起始边，创建原生螺纹特征（库规格如 M10x1.5；库中没有的规格报错并删除回落生成的特征；可用 `pitch_mm`、`diameter_mm` 覆盖螺距与直径），回读体积与面数变化，不保存 | 是 |
 | `solidworks_save_document` | 保存或另存为活动文档；`save_referenced` 同时保存本会话中被修改的引用文档（重组后的子装配体） | 是 |
-| `solidworks_close_documents` | 关闭活动文档、`paths` 列出的文档，或 `close_all` + `allowed_document_roots`：所有打开文档（含隐藏引用）须位于给定目录内且已保存，才一次关闭全部。有修改时须选 `save_changes`（先保存，任一失败则不关闭）或 `discard_unsaved_changes`；会随之卸载的隐藏文档若有修改同样先拒绝；结果列出已保存、已丢弃与仍打开的文档 | 是，可能覆盖文件或丢弃未保存修改 |
+| `solidworks_close_documents` | 关闭活动文档、`paths` 列出的文档，或 `close_all` + `allowed_document_roots`：所有打开文档（含隐藏引用）须位于给定目录内且已保存，才一次关闭全部。后两种方式遇到修改时须选 `save_changes`（先保存，任一失败则不关闭）或 `discard_unsaved_changes`，会随之卸载的隐藏文档若有修改同样先拒绝；不带 `save_changes` 关闭活动文档时，其修改及随之卸载的隐藏文档的修改会丢失；结果列出已保存、已丢弃与仍打开的文档 | 是，可能覆盖文件或丢弃未保存修改 |
 | `solidworks_add_coincident_mate` | 在两个组件的指定基准面/特征之间添加重合 Mate | 是 |
 | `solidworks_add_distance_mate` | 在两个组件的指定基准面/特征之间添加距离 Mate | 是 |
 | `solidworks_add_concentric_mate` | 按圆柱面半径范围添加同心 Mate，可选择是否锁转 | 是 |

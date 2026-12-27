@@ -16,8 +16,9 @@ PART, SUB, TOP, OTHER, DRW = (rf"C:\job\{name}" for name in ("p.SLDPRT", "sub.SL
 
 
 class Document:
-    def __init__(self, path, changed=False, uses=(), shown=True, can_save=True, title="Part1"):
+    def __init__(self, path, changed=False, uses=(), shown=True, can_save=True, title="Part1", suppressed=()):
         self.path, self.changed, self.uses, self.Visible, self.can_save = path, changed, uses, shown, can_save
+        self.suppressed = suppressed
         self.title = ntpath.splitext(ntpath.basename(path))[0] if path else title  # расширений в заголовке нет
 
     def GetPathName(self):
@@ -28,6 +29,17 @@ class Document:
 
     def GetSaveFlag(self):
         return self.changed
+
+    def SetSaveFlag(self):
+        self.changed = True
+
+    def GetType(self):
+        return 2 if self.path.endswith(".SLDASM") or self.uses else 1
+
+    def GetComponents(self, top_level_only):
+        assert top_level_only is False
+        return [SimpleNamespace(GetPathName=lambda path=path: path, GetSuppression2=lambda path=path: 0 if path in self.suppressed else 2)
+                for path in self.uses]
 
     def GetDependencies2(self, traverse, search, read_only):
         assert (traverse, search, read_only) == (True, False, False)
@@ -47,7 +59,7 @@ class SolidWorks:
     def _close(self, documents):
         for document in documents:
             document.Visible = document.changed = False
-        used = {path for d in self.documents if d.Visible for path in d.uses}
+        used = {path for d in self.documents if d.Visible for path in d.uses if path not in d.suppressed}
         self.documents = [d for d in self.documents if d.Visible or d.path in used]
 
     def CloseAllDocuments(self, include_unsaved):
@@ -102,7 +114,7 @@ def test_changed_document_left_open_is_reported(session):
 
 
 def test_close_all_refuses_when_a_hidden_change_would_vanish(session):
-    sw = session(Document(TOP, uses=(SUB, PART)), Document(SUB, shown=False), Document(PART, changed=True, shown=False))
+    sw = session(Document(TOP, uses=(SUB, PART)), Document(SUB, shown=False, uses=(PART,)), Document(PART, changed=True, shown=False))
     with pytest.raises(ValueError, match="nothing was closed.*p.SLDPRT.*save_changes=True"):
         close(close_all=True)
     assert sw.log == []
@@ -176,7 +188,12 @@ def test_part_used_by_an_open_assembly_keeps_its_changes_in_memory(session):
     sw = session(Document(PART, changed=True), Document(TOP, uses=(PART,)))
     result = close()
     assert result["status"] == "warn" and result["still_loaded"] is True and "discarded_unsaved_changes" not in result
-    assert "no longer marks them" in result["warnings"][0] and paths(sw) == [PART, TOP]
+    assert "stay in memory" in result["warnings"][0] and paths(sw) == [PART, TOP]
+    assert sw.documents[0].changed and not sw.documents[0].Visible      # пометка, снятая закрытием окна, возвращена
+    with pytest.raises(ValueError, match="nothing was closed.*p.SLDPRT"):
+        close(paths=[TOP], save_changes=True)
+    result = close(close_all=True, save_changes=True, allowed_document_roots=["C:\\job"])
+    assert result["saved_paths"] == [PART] and sw.documents == []
     sw = session(Document(PART), Document(TOP, uses=(PART,)))
     assert close() == {"status": "ok", "closed": "p", "still_loaded": True}
 
@@ -194,6 +211,7 @@ def test_hidden_changes_that_go_with_the_active_assembly(session):
     sw = session(*documents())
     result = close(paths=[TOP, SUB], save_changes=True)
     assert result["status"] == "ok" and set(result["saved_paths"]) == {TOP, SUB} and sw.documents == []
+    assert result["discarded_paths"] == [] and result["untouched_count"] == 0
 
 
 # --- перечисленные документы ------------------------------------------------------------------------------------------
@@ -202,7 +220,8 @@ def test_listed_documents_take_hidden_changes_only_with_consent(session):
     documents = lambda: (Document(TOP, uses=(PART,)), Document(PART, changed=True, shown=False))
     for option in ({}, {"save_changes": True}):
         sw = session(*documents())
-        with pytest.raises(ValueError, match="nothing was closed.*p.SLDPRT"):
+        advice = "save the documents you need with solidworks_save_document" if option else "or pass discard_unsaved_changes=True$"
+        with pytest.raises(ValueError, match=f"nothing was closed.*p.SLDPRT.*{advice}"):
             close(paths=[TOP], **option)
         assert sw.log == []
     sw = session(*documents())
@@ -242,3 +261,81 @@ def test_discarded_change_that_stays_in_memory_is_not_called_discarded(session):
 def test_same_name_part_and_assembly_are_told_apart(session):
     sw = session(Document(r"C:\job\a.SLDASM", changed=True), Document(r"C:\job\a.SLDPRT"))
     assert close(paths=[r"C:\job\a.SLDPRT"])["status"] == "ok" and paths(sw) == [r"C:\job\a.SLDASM"]
+
+
+def test_drawing_takes_its_hidden_changed_assembly(session):
+    sw = session(Document(DRW, uses=(TOP, PART)), Document(TOP, changed=True, shown=False, uses=(PART,)), Document(PART, shown=False))
+    with pytest.raises(ValueError, match="nothing was closed.*top.SLDASM"):
+        close(paths=[DRW])
+    assert sw.log == []
+
+
+def test_changed_part_with_its_own_window_stays_open(session):
+    sw = session(Document(TOP, uses=(PART,)), Document(PART, changed=True))
+    result = close(paths=[TOP])
+    assert result["status"] == "ok" and result["untouched_count"] == 1 and paths(sw) == [PART] and sw.documents[0].changed
+
+
+@pytest.mark.parametrize(("holder", "suppressed", "refused"), [(OTHER, (), False), ("", (), False), (OTHER, (PART,), True), ("", (PART,), True)])
+def test_another_assembly_holds_the_part_only_when_not_suppressed(session, holder, suppressed, refused):
+    sw = session(Document(TOP, uses=(PART,)), Document(holder, uses=(PART,), suppressed=suppressed), Document(PART, changed=True, shown=False))
+    if refused:
+        with pytest.raises(ValueError, match="nothing was closed.*p.SLDPRT"):
+            close(paths=[TOP])
+        assert sw.log == []
+    else:
+        result = close(paths=[TOP])
+        assert result["status"] == "ok" and result["discarded_paths"] == [] and paths(sw) == [holder, PART]
+
+
+def test_loss_that_was_not_foreseen_is_still_reported(session, monkeypatch):
+    monkeypatch.setattr(Document, "GetDependencies2", lambda *_args: None)
+    documents = lambda: (Document(TOP, uses=(PART,)), Document(PART, changed=True, shown=False))
+    for request in ({}, {"save_changes": True}, {"paths": [TOP]}, {"close_all": True}):
+        session(*documents())
+        result = close(**request)
+        assert result["status"] == "warn" and result["discarded_paths"] == [PART] and "lost" in result["warnings"][0]
+
+
+def test_document_without_readable_window_state_is_treated_as_hidden(session):
+    sw = session(Document(TOP, uses=(PART,)), Document(PART, changed=True, shown=False))
+    del sw.documents[1].Visible
+    with pytest.raises(ValueError, match="nothing was closed.*p.SLDPRT"):
+        close(paths=[TOP])
+
+
+def test_hidden_document_changed_by_saving_stops_the_close(session):
+    sw = session(Document(TOP, changed=True, uses=(PART,)), Document(PART, shown=False))
+    sw.after_save[TOP] = [PART]
+    with pytest.raises(ValueError, match="nothing was closed.*p.SLDPRT.*already saved: .*top.SLDASM"):
+        close(save_changes=True)
+    assert sw.log == [("save", TOP)]
+
+
+def test_never_saved_document_with_a_shared_title_is_not_closed(session):
+    sw = session(Document("", changed=True), Document(r"C:\job\Part1.SLDASM", changed=True))
+    with pytest.raises(ValueError, match="also called Part1"):
+        close()
+    assert sw.log == [] and len(sw.documents) == 2
+
+
+def test_document_that_did_not_close_is_not_called_closed(session, monkeypatch):
+    sw = session(Document(PART, changed=True))
+    monkeypatch.setattr(sw, "CloseDoc", lambda _name: None)
+    with pytest.raises(RuntimeError, match="did not close .*p.SLDPRT; already saved: .*p.SLDPRT"):
+        close(save_changes=True)
+
+
+def test_error_while_closing_does_not_hide_what_was_done(session, monkeypatch):
+    sw = session(Document(TOP, changed=True), Document(PART, changed=True))
+    plain = sw.CloseDoc
+
+    def busy(name):
+        if name == PART:
+            raise RuntimeError("Call was rejected by callee")
+        plain(name)
+
+    monkeypatch.setattr(sw, "CloseDoc", busy)
+    result = close(paths=[TOP, PART], save_changes=True)
+    assert result["status"] == "incomplete" and result["closed_paths"] == [TOP] and result["still_open"] == [PART]
+    assert result["saved_paths"] == [PART, TOP] and "rejected" in result["errors"][0]
