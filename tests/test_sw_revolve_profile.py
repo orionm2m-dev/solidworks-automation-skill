@@ -3,7 +3,7 @@ import math
 
 import pytest
 
-from scripts.sw_revolve import arc_points, axis_segment, check_profile_side
+from scripts.sw_revolve import arc_points, axis_segment, check_profile_side, snap_to_axis
 
 MM = 0.001
 
@@ -56,3 +56,36 @@ def test_profile_on_the_axis_only_is_refused():
     flat = verts([[0, 0], [0, 10], [0, 20]])
     with pytest.raises(ValueError, match="on the revolve axis"):
         check_profile_side(flat, (0.0, -1.0), (0.0, 1.0))
+
+
+def _on_slanted_axis(digits, offset=0.0):
+    """Прямоугольник 20 × 6 мм, прилегающий стороной к оси под 37°, координаты округлены (мм)."""
+    ux, uy = math.cos(math.radians(37)), math.sin(math.radians(37))
+    at = lambda along, away: [round(3 + along * ux - away * uy, digits), round(5 + along * uy + away * ux, digits)]
+    axis = [(3 * MM, 5 * MM), ((3 + 20 * ux) * MM, (5 + 20 * uy) * MM)]
+    return verts([at(0, offset), at(0, 6), at(20, 6), at(20, offset)]), axis
+
+
+@pytest.mark.parametrize(("digits", "offset", "count"), [(3, 0.0, 1), (4, 0.0, 1), (9, 0.0, 0), (9, 0.001, 2), (9, -0.0015, 2)])
+def test_points_near_a_slanted_axis_are_moved_onto_it(digits, offset, count):
+    profile, (p1, p2) = _on_slanted_axis(digits, offset)
+    snapped, moved = snap_to_axis(profile, p1, p2)
+    length = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
+    away = [abs((p2[0] - p1[0]) * (y - p1[1]) - (p2[1] - p1[1]) * (x - p1[0])) / length for x, y, _b in snapped]
+    assert away[0] < 1e-15 and away[3] < 1e-15 and snapped[1:3] == profile[1:3]
+    assert len(moved) == count and all(index in (0, 3) and shift < 2e-6 for index, shift in moved)
+    assert check_profile_side(snapped, p1, p2) == 1
+
+
+def test_real_gap_and_arcs_stay_as_given():
+    gap = verts([[0.0021, 0], [10, 0, 0.5], [10, 20], [0.0021, 20]])
+    assert snap_to_axis(gap, (0.0, 0.0), (0.0, 0.02)) == (gap, [])
+    dome = verts([[0.001, 0], [10, 0, 0.414], [0.0005, 10]])
+    snapped, moved = snap_to_axis(dome, (0.0, 0.0), (0.0, 0.01))
+    assert [v[2] for v in snapped] == [0.0, 0.414, 0.0] and [index for index, _shift in moved] == [0, 2]
+
+
+def test_points_that_fall_together_on_the_axis_are_refused():
+    tip = verts([[0, 0], [5, 0], [0.0015, 10], [0, 10]])
+    with pytest.raises(ValueError, match=r"profile_points_mm\[2\] and the next vertex"):
+        snap_to_axis(tip, (0.0, 0.0), (0.0, 0.01))
