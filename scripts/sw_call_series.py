@@ -5,7 +5,8 @@ SOLIDWORKS 2026 实测：进程外调用在不置位时每次约 7–10 ms，置
 
 - 撤销是一次同步 COM 写入：启动可能超时的子进程之前必须先 pause()。子进程被终止后 SOLIDWORKS 仍可能在执行它的最后一次
   调用，此时再写就会一直等待，超时结果无法返回；
-- 总是写 False 而不恢复旧值：上一个客户端若中途被终止，旧值会一直是 True；
+- 属性在 SOLIDWORKS 内部是计数器（实测）：写几次 True 就要写几次 False，多写的 False 无影响。因此一直写到读回 False：
+  中途被终止的客户端留下的计数也由此清除，不需要恢复旧值；
 - 用户打开菜单或对话框时 SOLIDWORKS 会拒绝调用，因此稍后重试；仍被拒绝时由 finish() 报告，下一次工具调用结束时会撤销。
 """
 import os
@@ -13,6 +14,7 @@ import time
 
 REJECTED = {-2147418111, -2147417846}  # RPC_E_CALL_REJECTED、RPC_E_SERVERCALL_RETRYLATER
 RETRIES, RETRY_SECONDS = 10, 0.1
+MAX_NESTING = 50
 
 _active = {}  # PID → 已置位的 SldWorks
 _paused = False
@@ -30,11 +32,14 @@ def begin(process_id, sw):
 
 
 def _clear(sw):
-    """@return 仍被 SOLIDWORKS 拒绝时为 False；进程已退出不算。"""
+    """@return 仍置位（SOLIDWORKS 拒绝调用）时为 False；进程已退出不算。"""
     for attempt in range(RETRIES):
         try:
-            sw.CommandInProgress = False
-            return True
+            for _ in range(MAX_NESTING):
+                sw.CommandInProgress = False
+                if not sw.CommandInProgress:
+                    return True
+            return False
         except Exception as exc:
             if not {getattr(exc, "hresult", None), *exc.args[:1]} & REJECTED:
                 return True

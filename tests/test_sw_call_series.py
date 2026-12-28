@@ -22,16 +22,22 @@ class ComError(Exception):
 
 
 class SolidWorks:
-    """Помнит каждую запись признака; refuse — код ошибки, times — сколько раз подряд снятие не проходит."""
+    """Признак — счётчик, как в SolidWorks 2026: каждая True прибавляет единицу, False убавляет до нуля.
+    refuse — код ошибки, times — сколько раз подряд снятие не проходит, left — что оставил прерванный клиент."""
 
-    def __init__(self, pid=11, refuse=None, times=10 ** 6):
-        self.__dict__.update(GetProcessID=pid, refuse=refuse, times=times, written=[])
+    def __init__(self, pid=11, refuse=None, times=10 ** 6, left=0):
+        self.__dict__.update(GetProcessID=pid, refuse=refuse, times=times, written=[], count=left)
+
+    def __getattr__(self, name):
+        assert name == "CommandInProgress"
+        return self.count > 0
 
     def __setattr__(self, name, value):
         assert name == "CommandInProgress"
         self.written.append(value)
         if self.refuse and not value and self.written.count(False) <= self.times:
             raise ComError(self.refuse)
+        self.__dict__["count"] = max(0, self.count + (1 if value else -1))
 
 
 @pytest.fixture
@@ -70,6 +76,13 @@ def test_flag_is_set_once_per_tool_call_and_taken_off_after_it(bound):
     assert during == [True] and sw.written == [True, False]
     call(op)
     assert sw.written == [True, False, True, False]
+
+
+@pytest.mark.parametrize("left", [1, 3])
+def test_marks_left_by_a_stopped_client_are_taken_off_too(bound, left):
+    sw = bound(SolidWorks(left=left))
+    assert "command_in_progress_left" not in call(_connected)
+    assert sw.count == 0 and sw.written == [True] + [False] * (left + 1)
 
 
 def test_flag_is_taken_off_when_the_tool_fails(bound):
@@ -119,7 +132,7 @@ def test_flag_that_stays_on_is_reported_and_taken_off_by_the_next_call(bound):
     answer = call(_connected)
     assert answer["status"] == "ok" and answer["command_in_progress_left"]["process_ids"] == [11]
     assert "command_in_progress_left" not in call(_connected)
-    assert sw.written[-2:] == [True, False]
+    assert sw.count == 0
 
 
 def test_nothing_is_written_after_a_child_process_was_stopped(bound, monkeypatch, tmp_path):
