@@ -1493,7 +1493,7 @@ def main(argv: list[str] | None = None) -> None:
         parser.error("the gateway listens on loopback only; remote clients come through a tunnel")
     import uvicorn
     if failed := leave_background_priority():
-        print("priority left as inherited:", ", ".join(failed), file=sys.stderr, flush=True)
+        log("priority left as inherited: " + ", ".join(failed))
     gateway = Gateway(GatewayConfig.load(args.config))
     uvicorn.run(build_app(gateway), host=args.host, port=args.port, log_level="warning")
 
