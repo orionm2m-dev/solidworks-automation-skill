@@ -125,6 +125,7 @@ def _load_automation_modules() -> None:
         "close_all_documents": connect.close_all_documents,
         "close_all_documents_scoped": connect.close_all_documents_scoped,
         "close_documents_by_paths": connect.close_documents_by_paths,
+        "close_never_saved": connect.close_never_saved,
         "extrude_boss": part.extrude_boss,
         "extrude_cut": part.extrude_cut,
         "extrude_cut_midplane": part.extrude_cut_midplane,
@@ -3964,9 +3965,11 @@ class SolidWorksCloseDocumentsInput(ActiveDocumentInput):
     allowed_document_roots: Optional[list[str]] = Field(default=None, min_length=1, max_length=20,
         description="With close_all: every open document (including hidden referenced documents) must be saved, unchanged and located under one of these absolute directories, otherwise nothing is closed (save_changes or discard_unsaved_changes allow changed ones). Replaces the single-document guard for close_all.")
     discard_unsaved_changes: bool = Field(default=False,
-        description="With close_all or paths: also close documents that carry unsaved changes, discarding them (for example version-conversion flags on hidden referenced documents). Never-saved documents are still refused.")
+        description="With close_all or paths: also close documents that carry unsaved changes, discarding them (for example version-conversion flags on hidden referenced documents). Never-saved documents are still refused: see never_saved_titles.")
     paths: Optional[list[str]] = Field(default=None, min_length=1, max_length=200,
         description="Close exactly these open documents (absolute paths) and nothing else; refused before closing anything if one is not open, or if it or a hidden document unloaded with it has unsaved changes, unless save_changes (listed documents only) or discard_unsaved_changes is set. Not combined with close_all or a single-document guard.")
+    never_saved_titles: Optional[list[str]] = Field(default=None, min_length=1, max_length=200,
+        description="Close exactly these never-saved documents (exact titles, also when they are not active) and nothing else; their content is lost. Refused before closing anything if a title is not that of one never-saved document, or, unless discard_unsaved_changes is set, if a hidden document with unsaved changes or an unnamed never-saved one without a window could be lost with them. Combined only with discard_unsaved_changes.")
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
 
 
@@ -8589,6 +8592,16 @@ def solidworks_close_documents(params: SolidWorksCloseDocumentsInput = SolidWork
             raise ValueError("save_changes and discard_unsaved_changes exclude each other.")
         if params.close_all and params.save_changes and not params.allowed_document_roots:
             raise ValueError("close_all with save_changes needs allowed_document_roots: only documents under them are written.")
+        if params.never_saved_titles:
+            if (params.close_all or params.paths or params.save_changes or params.allowed_document_roots
+                    or params.expected_document_path or params.expected_document_title):
+                raise ValueError("never_saved_titles is combined only with discard_unsaved_changes: close the never-saved documents "
+                                 "in a call of their own, the others in the next one.")
+            sw, _model = connect_solidworks(wait_seconds=1)
+            result = close_never_saved(sw, params.never_saved_titles, discard_unsaved_changes=params.discard_unsaved_changes)
+            clear_sketch_selection_cache()
+            _forget_closed_documents(sw)
+            return {"closed": "never_saved", **result}
         if params.paths:
             if params.close_all or params.allowed_document_roots or params.expected_document_path or params.expected_document_title:
                 raise ValueError("paths is not combined with close_all, allowed_document_roots or a single-document guard.")

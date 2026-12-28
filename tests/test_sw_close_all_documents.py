@@ -320,6 +320,68 @@ def test_never_saved_document_with_a_shared_title_is_not_closed(session):
     assert sw.log == [] and len(sw.documents) == 2
 
 
+def test_never_saved_documents_are_closed_by_title(session):
+    sw = session(Document(PART, changed=True), Document("", changed=True), Document("", title="Part2"))
+    result = close(never_saved_titles=["Part1"])                                  # не активный: активна деталь PART
+    assert (result["status"], result["closed_never_saved"], sw.log) == ("ok", ["Part1"], [("close", "Part1")])
+    assert [d.title for d in sw.documents] == ["p", "Part2"] and sw.documents[0].changed
+
+
+@pytest.mark.parametrize("params, reason", [
+    ({"never_saved_titles": ["Part2", "Part1"]}, "Nothing was closed: 2 open documents are called Part1"),
+    ({"never_saved_titles": ["Part2", "p"]}, "Nothing was closed: 1 open documents are called p.*Never saved now: .*Part2"),
+    ({"never_saved_titles": ["Part2", "Part2"]}, "duplicates"),
+    ({"never_saved_titles": ["Part2"], "close_all": True, "allowed_document_roots": ["C:\\job"]}, "combined only with"),
+    ({"never_saved_titles": ["Part2"], "save_changes": True}, "combined only with"),
+    ({"close_all": True, "save_changes": True, "allowed_document_roots": ["C:\\job"]},
+     r"\['Part1', 'Part2'\].*never_saved_titles in a separate call"),
+])
+def test_a_refusal_closes_nothing(session, params, reason):
+    sw = session(Document(PART, changed=True), Document("", changed=True), Document("", title="Part2"),
+                 Document(r"C:\job\Part1.SLDASM"))
+    with pytest.raises(ValueError, match=reason):
+        close(**params)
+    assert sw.log == [] and len(sw.documents) == 4
+
+
+def test_hidden_changes_are_not_lost_with_a_never_saved_assembly(session):
+    sw = session(Document("", uses=[PART], title="Assem1"), Document(PART, changed=True, shown=False))
+    with pytest.raises(ValueError, match="nothing was closed.*p.SLDPRT"):
+        close(never_saved_titles=["Assem1"])
+    assert sw.log == []
+    result = close(never_saved_titles=["Assem1"], discard_unsaved_changes=True)
+    assert (result["status"], result["discarded_paths"], sw.documents) == ("ok", [PART], [])
+
+
+def test_never_saved_documents_are_reported_as_they_are_after_closing(session, monkeypatch):
+    drawing, part = Document("", uses=["part"], title="Draw1"), Document("", changed=True)
+    part.GetPathName, part.path, drawing.GetType = lambda: "", "part", lambda: 3
+    sw = session(part, drawing)
+    result = close(never_saved_titles=["Part1"])                                  # чертёж держит деталь в памяти
+    assert (result["status"], result["closed_never_saved"], result["still_open"]) == ("incomplete", [], ["Part1"])
+    assert "only the windows" in result["warnings"][0]
+    with pytest.raises(ValueError, match=r"Nothing was closed: .*no window.*\['Part1'\]"):
+        close(never_saved_titles=["Draw1"])                                       # деталь ушла бы вместе с чертежом
+    result = close(never_saved_titles=["Draw1"], discard_unsaved_changes=True)
+    assert result["status"] == "warn" and result["closed_never_saved"] == ["Draw1"] and "['Part1']" in result["warnings"][0]
+    part.Visible = drawing.Visible = True
+    sw = session(part, drawing)
+    result = close(never_saved_titles=["Part1", "Draw1"])                         # чертёж закрывается первым
+    assert (result["status"], sw.log) == ("ok", [("close", "Draw1"), ("close", "Part1")])
+    part.Visible = drawing.Visible = True
+    sw = session(part, drawing)
+    monkeypatch.setattr(sw, "CloseDoc", lambda _title: None)
+    result = close(never_saved_titles=["Draw1"])
+    assert (result["status"], result["warnings"]) == ("incomplete", ["SOLIDWORKS did not close ['Draw1']: repeat the call"])
+
+
+def test_virtual_parts_go_with_their_never_saved_assembly(session):
+    virtual = r"C:\Temp\VC~~\Assem1\Part7^Assem1.SLDPRT"
+    session(Document("", uses=[virtual], title="Assem1"), Document(virtual, changed=True, shown=False))
+    result = close(never_saved_titles=["Assem1"])                                 # они хранятся только в этой сборке
+    assert (result["status"], result["closed_never_saved"], result["discarded_paths"]) == ("ok", ["Assem1"], [])
+
+
 def test_document_that_did_not_close_is_not_called_closed(session, monkeypatch):
     sw = session(Document(PART, changed=True))
     monkeypatch.setattr(sw, "CloseDoc", lambda _name: None)

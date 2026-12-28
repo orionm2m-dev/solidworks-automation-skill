@@ -947,9 +947,9 @@ def _save_changed(sw, targets):
 
 
 def _stored_in(path, targets):
-    """虚拟零部件“名称^装配体”保存在其装配体文件中；该装配体是否在 targets 内。"""
+    """虚拟零部件“名称^装配体”保存在其装配体文件中；该装配体是否在 targets 内（从未存盘的装配体没有路径，用标题）。"""
     name = os.path.splitext(os.path.basename(path))[0].casefold()
-    owners = {os.path.splitext(os.path.basename(row["path"]))[0].casefold() for row in targets}
+    owners = {(os.path.splitext(os.path.basename(row["path"]))[0] or row["title"]).casefold() for row in targets}
     return "^" in name and name.rsplit("^", 1)[1] in owners
 
 
@@ -996,7 +996,7 @@ def close_document(sw, document, save_changes=False):
                          "save it with solidworks_save_document and a path first")
     saved = []
     if save_changes:
-        if changed and not path:
+        if not path:
             raise ValueError(f"{title} has never been saved: save it with solidworks_save_document and a path first")
         saved, rows = _save_before_closing(sw, rows, [row for row in rows if same(row)])
     get_com_member(sw, "CloseDoc", path or title)
@@ -1024,6 +1024,74 @@ def close_document(sw, document, save_changes=False):
     return result
 
 
+def _never_saved_text(titles):
+    return (f"Never-saved documents must be saved or closed individually first: {titles}. Save each with solidworks_save_document and a "
+            "path, or lose the content of those you name in never_saved_titles in a separate call; then repeat this call")
+
+
+def close_never_saved(sw, titles, discard_unsaved_changes=False):
+    """
+    按标题关闭从未存盘的文档（不必是活动文档），其余文档不动；点名即同意丢失其内容。
+
+    拒绝条件（任何关闭之前）：标题重复；某标题不是恰好对应一个打开的、从未存盘的文档（标题不带扩展名，可能与已存盘的
+    文档相同）；discard_unsaved_changes 为 False 时，会随之卸载的隐藏文档有未保存修改（见 _unloaded_with；只保存在被点名
+    装配体内的虚拟零部件除外），或有未点名的、没有窗口的从未存盘文档（其“已修改”标记可能已被 CloseDoc 清除，不可信）。
+    关闭顺序：工程图、装配体、零件；关闭后以回读为准。
+    """
+    if len(set(titles)) != len(titles):
+        raise ValueError("never_saved_titles contain duplicates")
+    rows = list_open_document_rows(sw)
+    targets = []
+    for title in titles:
+        found = [row for row in rows if row["title"] == title]
+        if len(found) != 1 or found[0]["path"]:
+            raise ValueError(f"Nothing was closed: {len(found)} open documents are called {title}, with these paths: "
+                             f"{[row['path'] for row in found]}; exactly one that was never saved is needed (when two share a title, save "
+                             "one under a path first). Never saved now: "
+                             f"{[row['title'] for row in rows if not row['path']]}")
+        targets += found
+    if not discard_unsaved_changes:
+        unloaded = [path for path in _unloaded_with(rows, targets) if not _stored_in(path, targets)]
+        if unloaded:
+            _refuse_unloading(unloaded)
+        hidden = [row["title"] for row in rows if not row["path"] and row["title"] not in titles and not _is_visible(row)]
+        if hidden:
+            raise ValueError(f"Nothing was closed: these never-saved documents have no window and go with the last document that uses "
+                             f"them: {hidden}. Name them in never_saved_titles too, or pass discard_unsaved_changes=True")
+    errors = []
+    for row in sorted(targets, key=lambda row: -int(get_com_member(row["document"], "GetType"))):
+        try:
+            get_com_member(sw, "CloseDoc", row["title"])
+        except Exception as exc:
+            errors.append(f"{row['title']}: {exc}")
+    try:
+        after = list_open_document_rows(sw)
+    except Exception as exc:
+        raise RuntimeError(f"The documents were sent to close, but the list of open documents could not be read ({exc}); "
+                           f"close errors: {errors}") from exc
+    remaining = {row["title"]: _is_visible(row) for row in after if not row["path"]}
+    still_open = [title for title in titles if title in remaining]
+    not_closed = [title for title in still_open if remaining[title]]
+    lost = [path for path in _lost(rows, after) if not _stored_in(path, targets)]
+    also = [row["title"] for row in rows if not row["path"] and row["title"] not in remaining and row["title"] not in titles]
+    notes = [_LOST_NOTE] if lost and not discard_unsaved_changes else []
+    if not_closed:
+        notes.append(f"SOLIDWORKS did not close {not_closed}: repeat the call")
+    if len(not_closed) < len(still_open):
+        notes.append(f"another open document uses {[title for title in still_open if title not in not_closed]}: only the windows are "
+                     "closed, the changes stay in memory but are no longer marked as unsaved; close that document too")
+    if also:
+        notes.append(f"never-saved documents without a window that were used only by the closed ones are gone too: {also}")
+    return {
+        "status": "incomplete" if still_open else "warn" if notes else "ok",
+        "closed_never_saved": [title for title in titles if title not in remaining],
+        "still_open": still_open,
+        "discarded_paths": lost,
+        **({"errors": errors} if errors else {}),
+        **({"warnings": notes} if notes else {}),
+    }
+
+
 def close_all_documents(sw, discard_unsaved_changes=False):
     """
     关闭进程中的全部文档，不限目录，不保存。
@@ -1037,7 +1105,7 @@ def close_all_documents(sw, discard_unsaved_changes=False):
     dirty = [row for row in rows if row["needs_save"]]
     if discard_unsaved_changes:
         if untitled:
-            raise ValueError(f"Never-saved documents must be saved or closed individually first: {untitled}")
+            raise ValueError(_never_saved_text(untitled))
     elif dirty:
         unloaded = _unloaded_with(rows, [row for row in rows if not row["needs_save"]])
         if unloaded:
@@ -1073,7 +1141,7 @@ def close_all_documents_scoped(sw, allowed_document_roots, discard_unsaved_chang
     rows = list_open_document_rows(sw)
     untitled = [row["title"] for row in rows if not row["path"]]
     if untitled:
-        raise ValueError(f"Never-saved documents must be saved or closed individually first: {untitled}")
+        raise ValueError(_never_saved_text(untitled))
     dirty = [row["path"] for row in rows if row["needs_save"]]
     if dirty and not discard_unsaved_changes and not save_changes:
         raise ValueError("Documents with unsaved changes must be saved or closed individually first, "
