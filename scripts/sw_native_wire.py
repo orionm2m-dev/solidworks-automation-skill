@@ -115,6 +115,8 @@ def invoke_native(sw, target, action, timeout_seconds=240, **values):
     payload=dict(process_id=int(get(sw,'GetProcessID')),source=str(expected),action=action,**values)
     request=json.dumps(payload,ensure_ascii=False,allow_nan=False)
     if len(request.encode('utf-8'))>MAX_NATIVE_REQUEST_BYTES: raise ValueError('Native request exceeds 1 MiB')
+    from scripts import sw_call_series
+    sw_call_series.pause()  # 子进程可能超时，之后不得再等待 SOLIDWORKS
     proc=subprocess.run(['powershell.exe','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',str(Path(__file__).with_suffix('.ps1')),'-InteropRoot',str(interop)],input=request,capture_output=True,encoding='utf-8',errors='replace',timeout=int(timeout_seconds),creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
     if proc.returncode: raise RuntimeError(proc.stderr.strip() or proc.stdout.strip())
     return json.loads(proc.stdout.lstrip('\ufeff'))
