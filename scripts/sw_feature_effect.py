@@ -15,7 +15,7 @@ except ImportError:
     from sw_connect import get_com_member, pythoncom
 
 SW_SOLID_BODY = 0
-SAME_SIZE = 1e-6  # 体积与表面积的相对差；只在特征没有面、实体数相同时才用来判断
+SAME_SIZE = 1e-9  # 体积与表面积的相对差；只在特征没有面、实体数相同时才用来判断。宁可漏报“未变”，不可误报
 
 
 def _names(model):
@@ -27,16 +27,19 @@ def _names(model):
     return [str(body.Invoke(name, 0, call, True)) for body in bodies]
 
 
-def _size(model):
-    """@brief 整个零件的 (体积 m³, 表面积 m²)；没有实体时为 (0, 0)。"""
+def _size(model, names):
+    """@brief 整个零件的 (体积 m³, 表面积 m²)；没有实体时为 (0, 0)。有实体却读不到时抛出异常：无从比较。"""
+    if not names:
+        return 0.0, 0.0
     values = get_com_member(model, "GetMassProperties")
-    return (float(values[3]), float(values[4])) if values else (0.0, 0.0)
+    return float(values[3]), float(values[4])
 
 
 def solid_state(model):
     """@brief 建立特征之前的实体状态；读不到时返回 None，此后不作任何判断。"""
     try:
-        return {"names": _names(model), "size": _size(model)}
+        names = _names(model)
+        return {"names": names, "size": _size(model, names)}
     except Exception:
         return None
 
@@ -62,7 +65,7 @@ def feature_effect(model, feature, before, joins=True, separable=False):
             fields["merged_bodies"] = gone
         if fields or int(get_com_member(feature, "GetFaceCount") or 0):
             return fields, None
-        size = _size(model)
+        size = _size(model, names)
     except Exception:
         return fields, None
     if any(abs(new - old) > SAME_SIZE * max(new, old) for new, old in zip(size, before["size"])):
