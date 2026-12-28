@@ -97,6 +97,17 @@ def journal(row: dict, code: str, base: Path | None = None) -> str:
     return sha[:16]
 
 
+def _wait_job_empty(job, seconds: float = 5.0) -> None:
+    """The python.exe of a venv only starts the real interpreter: waiting for it says nothing about the runner itself."""
+    import win32job
+
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if not win32job.QueryInformationJobObject(job, win32job.JobObjectBasicAccountingInformation)["ActiveProcesses"]:
+            return
+        time.sleep(0.05)
+
+
 def _kill_on_close_job(proc: subprocess.Popen):
     """Job Object owned by this server: the draft (and anything it starts) ends when the server ends or is killed."""
     if os.name != "nt":
@@ -134,7 +145,8 @@ def run_draft(code: str, *, process_id: int, params: dict, timeout_seconds: floa
     writes its output and ctx.log to a file that is read back whatever the outcome (ok, error, timeout, crash)."""
     base = base or drafts_dir()
     (base / "tmp").mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=base / "tmp") as tmp:
+    # a stopped runner may hold its log for a moment longer: a leftover folder must not replace the answer
+    with tempfile.TemporaryDirectory(dir=base / "tmp", ignore_cleanup_errors=True) as tmp:
         folder = Path(tmp)
         request, result_path, log_path = folder / "request.json", folder / "result.json", folder / "log.txt"
         (folder / "draft.py").write_text(code, encoding="utf-8")
@@ -160,6 +172,7 @@ def run_draft(code: str, *, process_id: int, params: dict, timeout_seconds: floa
                     import win32job
 
                     win32job.TerminateJobObject(job, 1)
+                    _wait_job_empty(job)
                 proc.kill()
                 try:
                     proc.wait(timeout=30)
