@@ -16,7 +16,7 @@ from scripts import sw_review
 def h(tmp_path,monkeypatch):
     path=tmp_path/'part.sldprt';path.write_bytes(b'part')
     model=N(GetPathName=str(path),GetTitle=path.name,GetType=1)
-    sw=N(ActiveDoc=model)
+    utility=object();sw=N(ActiveDoc=model,GetMathUtility=lambda:utility)
     active=Mock(return_value=(sw,model));legacy=Mock(return_value=({'checks':{},'evaluation':{}},'legacy.json'))
     core=Mock(return_value=({'checks':{},'evaluation':{},'view_review':{'model_saved':False}},'view.json'))
     monkeypatch.setattr(server,'_active_model_required',active)
@@ -47,7 +47,7 @@ def test_new_mode_routes_exact_guards_and_arguments(h):
 def test_legacy_route_and_result_unchanged(h):
     values=dict(output_dir=h.values['output_dir'])
     result=invoke(values)
-    h.legacy.assert_called_once_with(h.model,values['output_dir'],basename='mcp_review')
+    h.legacy.assert_called_once_with(h.model,values['output_dir'],basename='mcp_review',utility=h.utility)
     h.core.assert_not_called();assert 'view_review' not in result
 
 

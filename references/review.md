@@ -137,6 +137,10 @@ python scripts/sw_review.py ^
 及 [ViewZoomTo2](https://help.solidworks.com/2023/english/api/sldworksapi/SolidWorks.Interop.sldworks~SolidWorks.Interop.sldworks.IModelDoc2~ViewZoomTo2.html)。
 安装类型库确认该方法是六个 DOUBLE 输入、VOID 返回；导出使用 `SaveBMP` 的 BOOL 返回。
 
+SOLIDWORKS 把缩放区域放在窗口可见部分（特征树右侧）的中央，而 `SaveBMP` 以整个窗口为中心，直接导出会偏移并裁掉一侧。
+因此 `scripts/sw_view_frame.py` 在缩放之后再设置 `Scale2` 与 `Translation3`，使区域或整个模型位于图片正中。给出 `zoom_box_mm` 时，
+较紧的方向每边留出约 1 %；整个模型保持“适合窗口”的比例，仅当图片比窗口窄时才缩小。
+
 报告记录每张图的视角、实际视向包围盒、调用返回状态，以及前后 `needs_save` 和共享读取的
 文件 SHA256。只修改显示方向、缩放与选择状态；不保存、不重建、不自动重试，最终保留最后一个
 请求视角。显示变化可能改变 dirty 标志，报告会如实保留。`ViewZoomTo2` 的返回不证明区域

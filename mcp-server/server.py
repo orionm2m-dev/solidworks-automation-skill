@@ -9283,7 +9283,9 @@ def solidworks_review_active(params: SolidWorksReviewInput) -> str:
                 process_id=params.process_id, expected_document_path=params.expected_document_path,
                 basename=params.basename, views=params.views, zoom_box_mm=params.zoom_box_mm)
         else:
-            report, report_path = run_review(model, params.output_dir, basename=params.basename)
+            from scripts.sw_view_frame import math_utility
+            report, report_path = run_review(model, params.output_dir, basename=params.basename,
+                                             utility=math_utility(_sw))
         evaluation = report.get("evaluation") or {}
         result = {
             "status": "failed" if evaluation.get("status") == "fail" else "review_required" if evaluation.get("manual_review_required") else "ok",

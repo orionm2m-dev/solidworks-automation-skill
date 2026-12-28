@@ -20,7 +20,7 @@ class Point:
 class Model:
     def __init__(self, path):
         self.path=path;self.calls=[];self.dirty=False
-        self.ActiveView=N(Orientation3=object())
+        self.ActiveView=N(Orientation3=object(),Scale2=2.0,Translation3=N(ArrayData=(.01,.02,0.)),GetVisibleBox=lambda:(261,124,1931,1054))
     def GetPathName(self):return str(self.path)
     def GetType(self):return 1
     def GetSaveFlag(self):return self.dirty
@@ -40,7 +40,7 @@ class Model:
 def h(tmp_path,monkeypatch):
     path=tmp_path/'model.sldprt';path.write_bytes(b'UNCHANGED-CAD')
     model=Model(path);seen=[]
-    utility=N(CreatePoint=lambda xyz:Point(xyz.value,seen))
+    utility=N(CreatePoint=lambda xyz:Point(xyz.value,seen),CreateVector=lambda xyz:N(ArrayData=tuple(xyz.value)))
     sw=N(ActiveDoc=model,GetProcessID=lambda:123,IsSame=lambda a,b:1 if a is b else 0,
          GetMathUtility=lambda:utility)
     monkeypatch.setattr(review,'inspect_bmp_preview',lambda p:dict(path=str(p),exists=True,size_bytes=11,likely_blank=False))
@@ -72,11 +72,25 @@ def test_multiple_selected_views_only_and_orientation_before_each_zoom(h):
     assert len(h.seen)==16
 
 
-def test_explicit_view_without_box_fits_once_and_skips_math(h):
-    h.sw.GetMathUtility=Mock(side_effect=AssertionError('not needed'))
-    run(h,views=['front'],zoom_box_mm=None)
-    assert [c[0] for c in h.model.calls]==['clear','view','fit','redraw','bmp']
-    h.sw.GetMathUtility.assert_not_called()
+def test_explicit_view_without_box_fits_once_and_centres_the_model(h):
+    # 先缩放到原点附近的小区域，读出窗口可见部分的中心，再适合窗口；数值由 test_sw_view_frame.py 检查
+    report,_=run(h,views=['front'],zoom_box_mm=None)
+    assert [c[0] for c in h.model.calls]==['clear','view','zoom','fit','redraw','bmp']
+    assert h.model.calls[2][1]==(-.01,-.01,-.01,.01,.01,.01)
+    assert report['view_review']['calls'][0]['centre_view_mm']==[0.0,0.0]
+
+
+@pytest.mark.parametrize('kind,utility,framed',[(1,True,1),(2,True,1),(3,True,0),(1,None,0)])
+def test_whole_model_preview_is_centred_for_models_only(h,monkeypatch,kind,utility,framed):
+    from scripts import sw_view_frame
+    frame=Mock(side_effect=RuntimeError('view refused'));monkeypatch.setattr(sw_view_frame,'frame_model',frame)
+    monkeypatch.setattr(review,'activate_model_for_preview',lambda m:True)
+    monkeypatch.setattr(review,'clear_selection_for_preview',lambda m:None)
+    h.model.GetType=lambda:kind
+    assert review.save_preview(h.model,h.tmp_path/'p.bmp','front',utility=utility)==str(h.tmp_path/'p.bmp')
+    assert frame.call_count==framed
+    # 居中失败时恢复 SOLIDWORKS 自己的适合窗口，预览照常导出
+    assert [c[0] for c in h.model.calls if c[0] in ('fit','bmp')]==['fit']*(1+framed)+['bmp']
 
 
 @pytest.mark.parametrize('bad',[[],[0,0,0,1,1], [0,0,0,0,1,1], [0,0,0,1,-1,1],

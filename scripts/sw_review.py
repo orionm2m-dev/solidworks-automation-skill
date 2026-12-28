@@ -524,6 +524,9 @@ def inspect_bmp_preview(path, sample_limit=200000):
     return info
 
 
+PREVIEW_SIZE = (1600, 1000)
+
+
 def zoom_to_fit(model):
     """缩放到适合窗口并刷新图形。"""
     get_com_member(model, "ViewZoomtofit2")
@@ -611,7 +614,7 @@ def set_standard_view(model, view_name="isometric"):
     zoom_to_fit(model)
 
 
-def save_preview(model, output_path, view_name="isometric", width=1600, height=1000):
+def save_preview(model, output_path, view_name="isometric", width=1600, height=1000, utility=None):
     """
     导出当前模型预览图。
 
@@ -621,6 +624,7 @@ def save_preview(model, output_path, view_name="isometric", width=1600, height=1
         view_name: 标准视图方向
         width: 导出图片宽度
         height: 导出图片高度
+        utility: IMathUtility；提供时把零件或装配体精确放到图片中央
 
     返回:
         输出路径字符串
@@ -632,6 +636,12 @@ def save_preview(model, output_path, view_name="isometric", width=1600, height=1
     activate_model_for_preview(model)
     clear_selection_for_preview(model)
     set_standard_view(model, view_name)
+    if utility is not None and get_com_member(model, "GetType") in (1, 2):
+        try:
+            from scripts.sw_view_frame import frame_model
+            frame_model(model, utility, int(width), int(height))
+        except Exception:  # noqa: BLE001 - 预览仍可使用，只是没有居中
+            zoom_to_fit(model)
     clear_selection_for_preview(model)
     ok = model.SaveBMP(str(output_path), int(width), int(height))
     if not ok or not output_path.exists():
@@ -643,10 +653,10 @@ def save_preview(model, output_path, view_name="isometric", width=1600, height=1
 def run_closeup_review(sw, model, output_dir, *, process_id, expected_document_path,
                        basename="review", views=None, zoom_box_mm=None):
     """按模型毫米包围盒导出定向局部预览；不重建、不保存、不自动重试。"""
-    from itertools import product
-    from scripts.sw_cam_feature_sketch import _call_method as call, _point
+    from scripts.sw_cam_feature_sketch import _call_method as call
     from scripts.sw_cam_thread import _file_hash
     from scripts.sw_operation_guard import absolute_document_path, _path_identity
+    from scripts.sw_view_frame import frame_box, frame_model
 
     if type(process_id) is not int or process_id <= 0:
         raise ValueError("Exact positive process_id required")
@@ -698,7 +708,7 @@ def run_closeup_review(sw, model, output_dir, *, process_id, expected_document_p
             "issues": [], "recommendations": ["Inspect the actual BMP close-ups; this is not geometry qualification."]}}
     write_review_report(report, report_path)
     try:
-        utility = call(sw, "GetMathUtility") if box is not None else None
+        utility = call(sw, "GetMathUtility")
         for view_name in requested_views:
             state = guard()
             if state["file_sha256"] != before["file_sha256"]:
@@ -710,25 +720,15 @@ def run_closeup_review(sw, model, output_dir, *, process_id, expected_document_p
             call(model, "ClearSelection2", True)
             call(model, "ShowNamedView2", "", STANDARD_VIEWS[view_name])
             entry["orientation_returned"] = True
-            if box is None:
-                call(model, "ViewZoomtofit2")
-            else:
-                # 官方示例要求先用 Orientation3 从模型坐标转至当前视向坐标。
-                orientation = model.ActiveView.Orientation3
-                points = [_point(utility, [v/1000.0 for v in corner], orientation)
-                          for corner in product(*[(box[i], box[i+3]) for i in range(3)])]
-                region = [min(p[i] for p in points) for i in range(3)] + [max(p[i] for p in points) for i in range(3)]
-                if any(region[i] >= region[i+3] for i in (0, 1)):
-                    raise ValueError("Degenerate projected zoom region")
-                entry["view_box_native_m"] = region
-                call(model, "ViewZoomTo2", *region)
+            entry.update(frame_model(model, utility, *PREVIEW_SIZE) if box is None
+                         else frame_box(model, utility, box, *PREVIEW_SIZE))
             entry["zoom_returned"] = True
             call(model, "GraphicsRedraw2")
             guard()
             image_path = directory / f"{basename}_{view_name}.bmp"
             if image_path.exists():
                 raise ValueError("Preview output already exists")
-            saved = call(model, "SaveBMP", str(image_path), 1600, 1000)
+            saved = call(model, "SaveBMP", str(image_path), *PREVIEW_SIZE)
             entry["bitmap_returned"] = True
             entry["bitmap_native_result"] = saved
             if saved is not True or not image_path.is_file() or image_path.stat().st_size == 0:
@@ -752,7 +752,7 @@ def run_closeup_review(sw, model, output_dir, *, process_id, expected_document_p
         raise
 
 
-def save_review_previews(model, output_dir, basename="review", views=None):
+def save_review_previews(model, output_dir, basename="review", views=None, utility=None):
     """
     导出多视角预览图。
 
@@ -768,7 +768,7 @@ def save_review_previews(model, output_dir, basename="review", views=None):
     views = views or ("isometric", "front", "top", "right")
     output_dir = _expand_path(output_dir)
     return [
-        save_preview(model, output_dir / f"{basename}_{view}.bmp", view)
+        save_preview(model, output_dir / f"{basename}_{view}.bmp", view, utility=utility)
         for view in views
     ]
 
@@ -1036,7 +1036,7 @@ def collect_geometry_measurements(model):
     return measurements
 
 
-def build_review_report(model, output_dir, basename="review", views=None, expected_outputs=None):
+def build_review_report(model, output_dir, basename="review", views=None, expected_outputs=None, utility=None):
     """
     生成结构化审查报告数据。
 
@@ -1057,7 +1057,7 @@ def build_review_report(model, output_dir, basename="review", views=None, expect
     zoom_to_fit(model)
 
     views = views or ("isometric", "front", "top", "right")
-    preview_paths = save_review_previews(model, output_dir, basename=basename, views=views)
+    preview_paths = save_review_previews(model, output_dir, basename=basename, views=views, utility=utility)
     previews = [inspect_bmp_preview(path) for path in preview_paths]
     expected = [_file_info(path) for path in (expected_outputs or [])]
     summary = collect_model_summary(model)
@@ -1356,7 +1356,7 @@ def write_markdown_summary(report, output_path):
     return str(output_path)
 
 
-def run_review(model, output_dir, basename="review", views=None, expected_outputs=None):
+def run_review(model, output_dir, basename="review", views=None, expected_outputs=None, utility=None):
     """
     一站式运行自审查并写入 `review_report.json`。
 
@@ -1370,6 +1370,7 @@ def run_review(model, output_dir, basename="review", views=None, expected_output
         basename=basename,
         views=views,
         expected_outputs=expected_outputs,
+        utility=utility,
     )
     report_path = write_review_report(report, output_dir / f"{basename}_review_report.json")
     summary_path = write_markdown_summary(report, output_dir / f"{basename}_review_summary.md")
