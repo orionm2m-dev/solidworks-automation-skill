@@ -55,6 +55,7 @@ def bound(monkeypatch):
     monkeypatch.delenv("SOLIDWORKS_MCP_CALL_SERIES", raising=False)
     monkeypatch.setattr(server, "_runtime_identity", SimpleNamespace(assert_current=lambda: {}))
     monkeypatch.setattr(series.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(series, "_paused", False)       # тесты CAM вызывают pause() без _run_locked
     yield bind
     assert series._active == {} and series._paused is False
 
