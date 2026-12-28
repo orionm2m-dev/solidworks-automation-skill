@@ -708,6 +708,37 @@ def detach_children_from_job_objects() -> None:
     utilities._create_job_object = lambda: None
 
 
+def leave_background_priority() -> list[str]:
+    """@brief Put the gateway on the priorities of an ordinary application; servers and SOLIDWORKS inherit them.
+
+    Task Scheduler starts a task below normal unless its settings say otherwise (priority 7): processor class "below
+    normal", low disk priority, memory priority 2 of 5. Every process started from the task inherits this, so SOLIDWORKS
+    of the clients gives way to any other work on the PC. Processes that are already running are not changed.
+    @return Names of the settings that could not be changed; the gateway works without them.
+    """
+    if sys.platform != "win32":
+        return []
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    this = wintypes.HANDLE(-1)  # pseudo handle of the current process
+    disk, memory = wintypes.ULONG(2), wintypes.ULONG(5)  # IoPriorityNormal, MEMORY_PRIORITY_NORMAL
+    steps = {
+        "processor": lambda: kernel.SetPriorityClass(this, 0x20),  # NORMAL_PRIORITY_CLASS
+        "disk": lambda: ctypes.WinDLL("ntdll").NtSetInformationProcess(this, 33, ctypes.byref(disk), 4) == 0,
+        "memory": lambda: kernel.SetProcessInformation(this, 0, ctypes.byref(memory), 4),
+    }
+    failed = []
+    for name, step in steps.items():
+        try:
+            if not step():
+                failed.append(name)
+        except Exception:  # noqa: BLE001 - an older Windows without the call must not stop the gateway
+            failed.append(name)
+    return failed
+
+
 class Child:
     """@brief One stdio server process for one client; lives in its own task so its context is entered/exited there."""
 
@@ -1461,6 +1492,8 @@ def main(argv: list[str] | None = None) -> None:
     if args.host not in ("127.0.0.1", "localhost", "::1"):
         parser.error("the gateway listens on loopback only; remote clients come through a tunnel")
     import uvicorn
+    if failed := leave_background_priority():
+        print("priority left as inherited:", ", ".join(failed), file=sys.stderr, flush=True)
     gateway = Gateway(GatewayConfig.load(args.config))
     uvicorn.run(build_app(gateway), host=args.host, port=args.port, log_level="warning")
 

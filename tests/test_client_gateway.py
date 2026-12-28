@@ -829,3 +829,45 @@ def test_end_process_refuses_a_reused_number_or_another_program(monkeypatch):
         assert g.end_process(proc.pid, created) is True
     finally:
         proc.kill()
+
+
+_PRIORITIES = """
+import ctypes, subprocess, sys
+from ctypes import wintypes as w
+k, nt, me = ctypes.WinDLL("kernel32"), ctypes.WinDLL("ntdll"), w.HANDLE(-1)
+def read():
+    disk, memory = w.ULONG(), w.ULONG()
+    nt.NtQueryInformationProcess(me, 33, ctypes.byref(disk), 4, None)
+    k.GetProcessInformation(me, 0, ctypes.byref(memory), 4)
+    return [k.GetPriorityClass(me), disk.value, memory.value]
+if sys.argv[1] == "read":
+    print(read())
+else:
+    disk, memory = w.ULONG(1), w.ULONG(2)
+    nt.NtSetInformationProcess(me, 33, ctypes.byref(disk), 4)
+    k.SetProcessInformation(me, 0, ctypes.byref(memory), 4)
+    print(read())
+    if sys.argv[1] == "leave":
+        sys.path.insert(0, sys.argv[2])
+        import client_gateway
+        print(client_gateway.leave_background_priority())
+    print(subprocess.run([sys.executable, __file__, "read"], capture_output=True, text=True).stdout.strip())
+"""
+
+
+@pytest.mark.skipif(not WIN, reason="Windows process priorities")
+@pytest.mark.parametrize("mode, expected", [
+    ("stay", ["[16384, 1, 2]", "[16384, 1, 2]"]),            # what a scheduled task hands down to its children
+    ("leave", ["[16384, 1, 2]", "[]", "[32, 2, 5]"])])
+def test_processes_started_by_the_gateway_leave_the_background_priority(tmp_path, mode, expected):
+    import subprocess
+    script = tmp_path / "priorities.py"
+    script.write_text(_PRIORITIES, encoding="utf-8")
+    run = subprocess.run([sys.executable, str(script), mode, str(Path(g.__file__).parent)], capture_output=True, text=True,
+                         timeout=60, creationflags=subprocess.BELOW_NORMAL_PRIORITY_CLASS)
+    assert run.stdout.split("\n")[:-1] == expected, run.stderr
+
+
+def test_leaving_the_background_priority_does_nothing_elsewhere(monkeypatch):
+    monkeypatch.setattr(g.sys, "platform", "linux")
+    assert g.leave_background_priority() == []
