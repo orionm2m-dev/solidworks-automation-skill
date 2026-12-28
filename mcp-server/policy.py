@@ -41,6 +41,7 @@ _READ: frozenset[str] = frozenset({
     "solidworks_inspect_motion_studies",
     "solidworks_validate_motion_study",
     "solidworks_inspect_native_geometry",
+    "solidworks_inspect_decals",
     "design_spec_validate",
 })
 

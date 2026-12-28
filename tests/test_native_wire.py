@@ -39,6 +39,40 @@ class NativeWireInputTests(unittest.TestCase):
         self.assertEqual(DecalInput(**base,picture_up=[0,1,0]).picture_up,(0,1,0))
         for wrong in ([0,0,0],[0,1],[0,float('nan'),1]):
             with self.assertRaises(ValidationError): DecalInput(**base,picture_up=wrong)
+    def test_print_area_needs_two_corners(self):
+        base=dict(expected_document_path='C:/part.SLDPRT',feature_name='Label',image_path='C:/label.png',point_mm=[1,2,3])
+        self.assertIsNone(DecalInput(**base).print_area_mm)
+        self.assertEqual(DecalInput(**base,print_area_mm=[0,0,3,10,5,3]).print_area_mm,(0,0,3,10,5,3))
+        for wrong in ([0,0,3],[0,0,3,0,0,3],[0,0,3,10,float('inf'),3],[0,0,3,20000,5,3]):
+            with self.assertRaises(ValidationError): DecalInput(**base,print_area_mm=wrong)
+    def test_print_area_is_checked_before_and_after(self):
+        # 区域在修改文档设置之前检查；放置后按面的贴图属性回读位置，不符则删除
+        cs=source('.cs')
+        block=cs[cs.index('static object AddFaceDecal'):cs.index('static double[] PictureBox')]
+        self.assertLess(block.index('DecalPlacement.Fit(place'),block.index('SetUserPreferenceToggle(store'))
+        self.assertLess(block.index('covered<DecalPlacement.Nothing'),block.index('SetUserPreferenceToggle(store'))
+        # 贴图创建之后的任何失败都删除新贴图，并说明零件中是否还留有它
+        for text in ('Decal count readback mismatch','Decal size readback mismatch','Decal direction readback mismatch','Decal position readback mismatch','PutDecal(d,face,r,place,true'):
+            self.assertLess(block.index('try{\n  IFaceDecalProperties laid;var stored=PutDecal('),block.index(text)); self.assertLess(block.index(text),block.index('}catch(Exception e){throw new Exception(e.Message+(DropNew(d,before)?'))
+        self.assertIn('ext.GetDecalsCount()>before',block);self.assertIn('Max(q=>((IDecal)q).DecalID)',block)
+        self.assertIn('if(shown==null||DecalPlacement.Miss(shown,target,place.width,place.height)>DecalPlacement.Tolerance)',block)
+        self.assertIn('r.print_area_mm.Select(q=>q/1000).ToArray()',block)
+        self.assertIn('material.XPosition=flip?-place.shift[0]:place.shift[0];material.YPosition=place.shift[1];',cs)
+    def test_inspecting_decals_changes_nothing(self):
+        cs=source('.cs')
+        block=cs[cs.index('static object[] DecalRows'):cs.index('public static string Run')]
+        for call in ('DeleteDecal','AddDecal','SetUserPreference','ForceRebuild','GraphicsRedraw','CreateDecal'): self.assertNotIn(call,block)
+    def test_decals_are_paired_with_face_properties_by_number(self):
+        # GetDecals 倒序，面的贴图属性升序：必须先按序号排序，并核对图片文件与宽高比
+        cs=source('.cs')
+        block=cs[cs.index('static object[] DecalRows'):cs.index('public static string Run')]
+        self.assertIn('OrderBy(q=>((IDecal)q).DecalID)',block)
+        self.assertIn('index>=0&&laid.Length==mates.Length?laid[index]:null',block)
+        self.assertIn('DecalPlacement.State(DecalPlacement.Miss(shown,middle,full.width,full.height),covered,material.XPosition,material.YPosition)',block)
+        for state in ('full','middle','beside','beyond'): self.assertIn(f'state=="{state}"',block)
+        self.assertIn('mine.TextureFilename,material.TextureFilename',block)
+        # 位置公式只对 Surface 映射实测过；一行读取失败不能丢掉其余贴图
+        self.assertLess(block.index('material.MappingType!=0'),block.index('try{return Describe('))
     def test_decal_size_is_explicit_and_read_back(self):
         # 自动铺满只用于方向无法确定的面；宽高必须从文档中的贴图回读
         cs=source('.cs')
@@ -46,7 +80,7 @@ class NativeWireInputTests(unittest.TestCase):
         self.assertIn('material.FitHeight=place==null;material.FitWidth=place==null;',block)
         self.assertIn('Decal size readback mismatch',block)
         # 拒绝 picture_up 必须发生在修改文档设置之前
-        self.assertLess(block.index('Placement(face,r)'),block.index('SetUserPreferenceToggle(store'))
+        self.assertLess(block.index('Placement(face,r.rotation_deg,r.picture_up)'),block.index('SetUserPreferenceToggle(store'))
         self.assertIn('FirstOrDefault(x=>x.DecalID==id)',block)
     def test_mirrored_decal_is_laid_again_and_checked(self):
         # SOLIDWORKS 可能自行左右翻转图片：先删除再反向放置，并回读方向
@@ -84,7 +118,7 @@ class NativeWireInputTests(unittest.TestCase):
     def test_every_python_action_is_handled_natively(self):
         # Python 注册的每个操作都必须在 C# 子进程中有对应分支，避免落到 Unsupported operation
         actions=set(re.findall(r"run\(params,'([a-z_]+)'",source('.py')))
-        self.assertEqual(actions,{'inspect','build','import','replace','paint_face','decal','clear_decals','exclude'})
+        self.assertEqual(actions,{'inspect','build','import','replace','paint_face','decal','decals','clear_decals','exclude'})
         handled=set(re.findall(r'r\.action=="([a-z_]+)"',source('.cs')))
         self.assertLessEqual(actions,handled)
     def test_only_import_requests_save(self):

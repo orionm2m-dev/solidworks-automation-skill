@@ -16,8 +16,18 @@ $data=[IO.File]::ReadAllText($env:DECAL_CASES) | ConvertFrom-Json
 Add-Type -TypeDefinition ([IO.File]::ReadAllText($env:DECAL_CODE))
 $rows=foreach($c in $data){ try { if($c.laid){$q=$c.laid; @{laid=[DecalPlacement]::Laid($q[0],$q[1],$q[2],$q[3],$q[4])}; continue}
   if($c.flip){$q=$c.flip; @{angle=[DecalPlacement]::AppliedAngle($q[0],$q[1]);mirror=[DecalPlacement]::AppliedMirror($q[2],$q[1]);seen=[DecalPlacement]::Flipped($q[3],$q[2],$q[4])}; continue}
+  if($c.read){$q=$c.read; $p=[DecalPlacement]::Read([double[]]$q.right,[double[]]$q.up,[double[]]$q.u,[double[]]$q.v,[double[]]$q.uv,[double[]]$q.mid,$q.diagonal,[double[]]$q.move,[double[]]$q.scale,$q.angle,$q.mirrored,[double[]]$q.points)
+    if($p -eq $null){@{none=$true}}else{@{center=$p.center;right=$p.right;up=$p.up;w=$p.width;h=$p.height;box=[DecalPlacement]::Box($p.center,$p.right,$p.up,$p.width,$p.height)}}; continue}
+  if($c.cover){$q=$c.cover; @{covered=[DecalPlacement]::Covered([double[]]$q.points,[double[]]$q.center,[double[]]$q.right,[double[]]$q.up,$q.w,$q.h)}; continue}
+  if($c.state){$q=$c.state; @{state=[DecalPlacement]::State($q[0],$q[1],$q[2],$q[3])}; continue}
+  if($c.leaning){$q=$c.leaning; @{leaning=[DecalPlacement]::Leaning($q[0],[double[]]$q[1],[double[]]$q[2])}; continue}
+  if($c.diagonal){$q=$c.diagonal; @{diagonal=[DecalPlacement]::Diagonal($q.fitted,[double[]]$q.body,$q.scale,$q.width)}; continue}
+  if($c.miss){$q=$c.miss; $p=New-Object DecalPlacement+Picture; $p.center=[double[]]$q.shown[0..2]; $p.width=$q.shown[3]; $p.height=$q.shown[4]
+    @{miss=[DecalPlacement]::Miss($p,[double[]]$q.wanted[0..2],$q.wanted[3],$q.wanted[4])}; continue}
+  if($c.middle){$q=$c.middle; @{center=[DecalPlacement]::Center([double[]]$q.u,[double[]]$q.v,[double[]]$q.mid,[double[]]$q.points)}; continue}
   $up=if($c.up){[double[]]$c.up}else{$null}
   $r=[DecalPlacement]::Resolve([double[]]$c.n,[double[]]$c.u,[double[]]$c.v,$c.su,$c.sv,$c.rot,$up)
+  if($c.area){[DecalPlacement]::Fit($r,[double[]]$c.n,[double[]]$c.center,[double[]]$c.area); @{w=$r.width;h=$r.height;shift=$r.shift;right=$r.right;up=$r.up}; continue}
   if($r -eq $null){@{none=$true}}else{@{right=$r.right;up=$r.up;w=$r.width;h=$r.height;angle=$r.angle_deg}} } catch { @{error=$_.Exception.Message} } }
 ConvertTo-Json -Compress -Depth 4 @($rows)"""
 
@@ -159,3 +169,132 @@ def test_a_flipped_picture_is_noticed_and_cancelled(tmp_path):
     assert all(r["laid"] for r in resolve(tmp_path, checks))
     untouched = [{"laid": [*stored(angle, w, h, True), angle, w, h]} for angle, w, h, flips in wanted if flips]
     assert not any(r["laid"] for r in resolve(tmp_path, untouched))
+
+
+def turned(right, up, angle, mirror_width=False, mirror_height=False):
+    """Right and up of a picture turned counter-clockwise, then mirrored, as seen on the face."""
+    c, s = math.cos(math.radians(angle)), math.sin(math.radians(angle))
+    r, u = [a * c + b * s for a, b in zip(right, up, strict=True)], [b * c - a * s for a, b in zip(right, up, strict=True)]
+    return [-q for q in r] if mirror_width else r, [-q for q in u] if mirror_height else u
+
+
+def reading(row, right, up):
+    """Arguments of Read for a measured face, in metres."""
+    uv = [q / 1000 for q in row["uv_mm"]]
+    box = [q / 1000 for q in row["box_mm"]]
+    middle = [(box[i] + box[i + 3]) / 2 for i in range(3)]
+    return {"right": right, "up": up, "u": row["u"], "v": row["v"], "uv": uv, "mid": middle, "move": row["move"], "scale": row["scale"],
+            "angle": row["angle"], "mirrored": row["mirrored"], "points": box[:3] + box[3:] + middle}, middle
+
+
+def test_place_of_a_picture_is_read_back_from_the_face(tmp_path):
+    """16 x 8 mm pictures laid 7 mm right and 4 mm up of the face centre on a 100 x 60 x 40 mm block, turned and mirrored."""
+    rows = json.loads((Path(__file__).parent / "fixtures" / "decal_texture_readback.json").read_text(encoding="utf-8"))
+    defaults = {(0, 0, 1): (1, 0, 0), (0, 0, -1): (1, 0, 0), (0, 1, 0): (-1, 0, 0), (-1, 0, 0): (0, -1, 0)}
+    cases, wanted = [], []
+    for row in rows:
+        right = defaults[tuple(row["normal"])]
+        up = cross(row["normal"], right)
+        case, middle = reading(row, right, up)
+        cases.append({"read": {**case, "diagonal": math.sqrt(0.1 ** 2 + 0.06 ** 2 + 0.04 ** 2)}})
+        wanted.append(([m + 0.007 * a + 0.004 * b for m, a, b in zip(middle, right, up, strict=True)],
+                       *turned(right, up, row["rotation_deg"], row["mirror_width"], row["mirror_height"])))
+    assert len(rows) == 32
+    for row, (center, right, up), got in zip(rows, wanted, resolve(tmp_path, cases), strict=True):
+        assert close(got["center"], center, 2e-6) and close([got["w"], got["h"]], [0.016, 0.008], 1e-7), (row, got)
+        assert close(got["right"], right, 1e-6) and close(got["up"], up, 1e-6), (row, got)
+
+
+def test_pictures_are_centred_on_the_display_mesh(tmp_path):
+    """Pictures laid by SOLIDWORKS 2026 over D-shaped, triangular, elliptic and quarter-ring faces, upright and turned by 90 degrees.
+
+    The surface parameters of such faces reach beyond the face, on either side; the mesh of an ellipse is not symmetric."""
+    rows = json.loads((Path(__file__).parent / "fixtures" / "decal_texture_shapes.json").read_text(encoding="utf-8"))
+    reads, middles, faces = [], [], []
+    for row in rows:
+        u, v = row["u"], row["v"]
+        n = cross(u, v)
+        off = sum(a * b for a, b in zip(row["mid_mm"], n, strict=True))
+        points = [(a * p + b * q + c * off) / 1000 for p, q in zip(row["mesh_u_mm"], row["mesh_v_mm"], strict=True) for a, b, c in zip(u, v, n, strict=True)]
+        points += points[:3]
+        case = {"u": u, "v": v, "mid": [q / 1000 for q in row["mid_mm"]], "points": points}
+        reads.append({"read": {**case, "right": row["right"], "up": row["up"], "uv": [q / 1000 for q in row["uv_mm"]], "diagonal": row["diagonal_mm"] / 1000,
+                               "move": row["move"], "scale": row["scale"], "angle": row["angle"], "mirrored": row["mirrored"]}})
+        middles.append({"middle": case})
+        faces.append([(points[i] + points[i + 3]) / 2 for i in range(3)])
+    got = resolve(tmp_path, reads + middles)
+    assert len(rows) == 28 and len({row["kind"] for row in rows}) == 7
+    for row, face, picture, middle in zip(rows, faces, got, got[len(rows):], strict=False):
+        assert close(middle["center"], face, 1e-9), (row, middle)
+        assert close(picture["center"], face, 1e-6), (row, picture, face)
+        assert close(sorted([picture["w"], picture["h"]]), sorted(q / 1000 for q in row["size_mm"]), 1e-6), (row, picture)
+
+
+def test_a_cut_face_takes_its_picture_along(tmp_path):
+    """A 100 x 60 mm picture on a plate 10 mm thick; cuts left the face -50..30, then -50..-10 mm wide (measured)."""
+    plate = {"u": (-1, 0, 0), "v": (0, 1, 0), "scale": [1.17047, 1.950783], "angle": 0, "mirrored": False}
+    left = resolve(tmp_path, [{"read": reading({**plate, "box_mm": [-50, -30, 0, edge, 30, 0], "uv_mm": [-edge, 50, -30, 30], "move": [move, 0.03]},
+                                               (1, 0, 0), (0, 1, 0))[0] | {"diagonal": 0.117047}} for edge, move in ((30, 0.1154358), (-10, 0.2463073))])
+    for got, middle in zip(left, (-0.01, -0.03), strict=True):  # same size, now around the middle of what is left
+        assert close(got["center"], (middle, 0, 0), 2e-6) and close([got["w"], got["h"]], [0.1, 0.06], 1e-6)
+        assert close(got["box"], (middle - 0.05, -0.03, 0, middle + 0.05, 0.03, 0), 2e-6)
+    crooked, = resolve(tmp_path, [{"read": {**reading({**plate, "box_mm": [0, 0, 0, 1, 1, 0], "uv_mm": [0, 1, 0, 1], "move": [0, 0]}, (C, C, 0), (-C, C, 0))[0], "diagonal": 1}}])
+    assert crooked["none"]  # directions that are not those of the surface: no answer rather than a wrong one
+
+
+def test_print_area_sets_size_and_shift(tmp_path):
+    face = {"n": (0, 0, 1), "u": (1, 0, 0), "v": (0, 1, 0), "su": 0.1, "sv": 0.06, "center": (0.01, 0.02, 0.005)}
+    area = (0.0, 0.01, 0.005, 0.03, 0.05, 0.005)  # 30 x 40 mm, its middle 5 mm right and 10 mm up of the face centre
+    plain, quarter, swapped = resolve(tmp_path, [{**face, "area": area}, {**face, "area": area, "rot": 90}, {**face, "area": area[3:] + area[:3]}])
+    assert close([plain["w"], plain["h"], *plain["shift"]], [0.03, 0.04, 0.005, 0.01], 1e-9)
+    assert close([quarter["w"], quarter["h"], *quarter["shift"]], [0.04, 0.03, 0.005, 0.01], 1e-9)  # the shift does not turn with the picture
+    assert close([swapped["w"], swapped["h"], *swapped["shift"]], [0.03, 0.04, 0.005, 0.01], 1e-9)
+    c, s = math.cos(math.radians(30)), math.sin(math.radians(30))
+    corners = [0.01 + sign * (0.01 * c - 0.005 * s) for sign in (-1, 1)], [0.02 + sign * (0.01 * s + 0.005 * c) for sign in (-1, 1)]
+    leaning, off_plane, empty = resolve(tmp_path, [
+        {**face, "rot": 30, "area": (corners[0][0], corners[1][0], 0.005, corners[0][1], corners[1][1], 0.005)},
+        {**face, "area": (0, 0, 0.005, 0.03, 0.04, 0.0052)}, {**face, "area": (0, 0, 0.005, 0.03, 0, 0.005)}])
+    assert close([leaning["w"], leaning["h"], *leaning["shift"]], [0.02, 0.01, 0, 0], 1e-9)  # the area leans with the picture
+    assert "plane" in off_plane["error"] and "no width or height" in empty["error"]
+
+
+def test_share_of_a_picture_that_lies_on_the_face(tmp_path):
+    """An L-shaped face 100 x 60 mm without its quarter x > 0, y > 0, as a mesh of two rectangles 20 mm above the origin."""
+    def slab(x0, y0, x1, y1, z=0.02):
+        return [x0, y0, z, x1, y0, z, x1, y1, z, x1, y1, z, x0, y1, z, x0, y0, z]
+
+    mesh = slab(-0.05, -0.03, 0.05, 0) + slab(-0.05, 0, 0, 0.03)
+    base = {"points": mesh, "right": (1, 0, 0), "up": (0, 1, 0), "w": 0.02, "h": 0.01}
+    quarter = {"right": (0, 1, 0), "up": (-1, 0, 0), "w": 0.01, "h": 0.02}
+    lean = {"right": (C, C, 0), "up": (-C, C, 0), "w": 0.02, "h": 0.02}
+    cases = [({"center": (-0.02, -0.01, 0.02)}, 1), ({"center": (0.02, 0.015, 0.02)}, 0), ({"center": (0, 0.015, 0.02)}, 0.5), ({"center": (0.05, -0.015, 0.02)}, 0.5),
+             ({"center": (0, 0.015, 0.02), **quarter}, 0.5), ({"center": (0, 0, 0.02), **lean}, 0.75), ({"center": (0.2, 0, 0.02)}, 0),
+             ({"center": (0, 0, 0.02), "w": 0.1, "h": 0.06}, 0.75), ({"center": (0, 0, 0.02), "w": 0.2, "h": 0.12}, 0.1875)]
+    got = resolve(tmp_path, [{"cover": {**base, **case}} for case, _share in cases])
+    assert close([row["covered"] for row in got], [share for _case, share in cases], 1e-9), got
+
+
+def test_what_is_said_about_a_picture(tmp_path):
+    """Deviation from a full picture, share on the face, stored shift; lengths in metres."""
+    cases = [((0.00004, 0.7, 0, 0), "full"), ((0.00004, 0.7, 0.00003, 0), "full"), ((0.01, 0.9, 0, 0), "middle"), ((0.01, 1, 0.00002, -0.00002), "middle"),
+             ((0.01, 1, 0.005, 0), "inside"), ((0.01, 1, 0, -0.005), "inside"), ((0.01, 0.997, 0.005, 0), "inside"), ((0.01, 0.9, 0.005, 0), "beyond"),
+             ((0.01, 0.9, 0, 0.005), "beyond"), ((0.01, 0, 0.005, 0.005), "beside"),
+             ((0.01, 0, 0, 0), "beside")]  # in the middle of the face, but over a hole
+    assert [row["state"] for row in resolve(tmp_path, [{"state": case} for case, _state in cases])] == [state for _case, state in cases]
+
+
+def test_deviation_and_diagonal(tmp_path):
+    base = (0.01, 0.02, 0.03, 0.1, 0.06)
+    moved = [tuple(q + (0.001 * (i + 1) if i == k else 0) for i, q in enumerate(base)) for k in range(5)]
+    rows = resolve(tmp_path, [{"miss": {"shown": shown, "wanted": base}} for shown in (base, *moved)])
+    assert close([row["miss"] for row in rows], [0, 0.001, 0.002, 0.003, 0.004, 0.005], 1e-12)
+    body = (0, 0, 0, 0.03, 0.04, 0.12)  # a decal fitted by SOLIDWORKS stores no useful width
+    fitted, explicit = resolve(tmp_path, [{"diagonal": {"fitted": True, "body": body, "scale": 9, "width": 9}}, {"diagonal": {"fitted": False, "body": body, "scale": 6.5, "width": 0.02}}])
+    assert close([fitted["diagonal"], explicit["diagonal"]], [0.13, 0.13], 1e-12)
+
+
+def test_a_leaning_picture_is_told_on_any_flat_face(tmp_path):
+    front, slanted, along, turned = (0, 0, 1), (0, 0.7413, 0.6712), (1, 0, 0), (math.cos(math.radians(30)), math.sin(math.radians(30)), 0)
+    cases = [((0, front, along), False), ((-90, front, (0, -1, 0)), False), ((270.004, front, (0, -1, 0)), False), ((30, front, turned), True),
+             ((0, front, turned), True), ((180, slanted, (-1, 0, 0)), False), ((90, slanted, (0, 0.6712, -0.7413)), False), ((30, slanted, along), True)]
+    assert [row["leaning"] for row in resolve(tmp_path, [{"leaning": case} for case, _lean in cases])] == [lean for _case, lean in cases]
