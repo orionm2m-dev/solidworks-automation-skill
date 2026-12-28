@@ -3650,7 +3650,7 @@ class SolidWorksSketchOnPlaneInput(ActiveDocumentInput):
         description="Start the feature on a plane offset this far from the sketch plane along its normal, mm; negative is behind the plane. The extrude direction itself is unchanged, so check feature_box_mm in the result. Not available with midplane.",
     )
     merge: bool = Field(default=True, description="Boss only: False keeps the result as a separate solid body instead of merging it.")
-    color: Optional[str] = Field(default=None, min_length=1, description="Optional appearance for the faces of this feature only: preset name or #RRGGBB. Later features and cuts do not take it, they show the document color; color the whole part with solidworks_set_appearance target=document.")
+    color: Optional[str] = Field(default=None, min_length=1, description="Optional appearance for the faces of this feature only: preset name or #RRGGBB. Later features and cuts do not take it, they show the document color, which solidworks_set_appearance target=document changes.")
     feature_name: Optional[str] = Field(default=None, max_length=120, description="Optional name for the created feature in the tree.")
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
 
@@ -8819,8 +8819,9 @@ def solidworks_set_appearance(params: SolidWorksSetAppearanceInput) -> str:
     component or features. With both, the main colour of the appearance is replaced and its bump map and finish stay, in
     SOLIDWORKS and in Visualize. On a feature it also replaces appearances of its faces, which would hide it.
     A feature color covers only the faces of that feature: later features and cuts without their own color show the
-    document color, and a face merged flush with an earlier feature stays with that feature. For one color on the whole
-    part, including features added later, use target=document. The document is marked modified, not saved."""
+    document color, and a face merged flush with an earlier feature stays with that feature. target=document colors
+    the whole part, including features added later, except features and faces that have their own color: recolor those
+    with target=feature. The document is marked modified, not saved."""
 
     def op():
         from scripts.sw_cam_feature_sketch import _call_method as call
