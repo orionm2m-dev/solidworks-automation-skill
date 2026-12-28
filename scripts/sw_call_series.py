@@ -17,6 +17,7 @@ RETRIES, RETRY_SECONDS = 10, 0.1
 MAX_NESTING = 50
 
 _active = {}  # PID → 已置位的 SldWorks
+_left = []  # 未能撤销的 PID；不再重试，由 finish() 报告
 _paused = False
 
 
@@ -49,21 +50,20 @@ def _clear(sw):
 
 
 def pause():
-    """@brief 撤销，且本次工具调用不再置位：启动子进程、退出 SOLIDWORKS、使用加载项界面之前调用。
-    @return 仍置位的进程号。"""
+    """@brief 撤销，且本次工具调用不再置位：启动子进程、退出 SOLIDWORKS、使用加载项界面之前调用。"""
     global _paused
     _paused = True
-    left = []
     while _active:
         process_id, sw = _active.popitem()
         if not _clear(sw):
-            left.append(process_id)
-    return left
+            _left.append(process_id)
 
 
 def finish():
     """@brief 工具调用结束。 @return 仍置位的进程号。"""
     global _paused
-    left = pause()
+    pause()
+    left = _left[:]
+    _left.clear()
     _paused = False
     return left

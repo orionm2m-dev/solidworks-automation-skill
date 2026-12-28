@@ -57,7 +57,7 @@ def bound(monkeypatch):
     monkeypatch.setattr(series.time, "sleep", lambda _s: None)
     monkeypatch.setattr(series, "_paused", False)       # тесты CAM вызывают pause() без _run_locked
     yield bind
-    assert series._active == {} and series._paused is False
+    assert (series._active, series._left, series._paused) == ({}, [], False)
 
 
 def call(operation):
@@ -134,6 +134,30 @@ def test_flag_that_stays_on_is_reported_and_taken_off_by_the_next_call(bound):
     assert answer["status"] == "ok" and answer["command_in_progress_left"]["process_ids"] == [11]
     assert "command_in_progress_left" not in call(_connected)
     assert sw.count == 0
+
+
+def test_flag_that_stays_on_is_reported_with_the_error_of_the_tool(bound):
+    sw = bound(SolidWorks(refuse=REJECTED))
+
+    def op():
+        server.connect_solidworks()
+        raise ComError(REJECTED)
+
+    answer = call(op)
+    assert answer["status"] == "error" and answer["command_in_progress_left"]["process_ids"] == [11]
+    assert sw.written == [True] + [False] * series.RETRIES
+
+
+def test_flag_that_a_pause_could_not_take_off_is_reported_but_not_tried_again(bound):
+    sw = bound(SolidWorks(refuse=REJECTED))
+
+    def op():
+        server.connect_solidworks()
+        series.pause()
+        return {"status": "ok"}
+
+    assert call(op)["command_in_progress_left"]["process_ids"] == [11]
+    assert sw.written == [True] + [False] * series.RETRIES
 
 
 def test_nothing_is_written_after_a_child_process_was_stopped(bound, monkeypatch, tmp_path):
