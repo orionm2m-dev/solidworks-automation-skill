@@ -867,8 +867,11 @@ def _run_pia_pack_script(payload: dict[str, Any]) -> dict[str, Any]:
     cmd = ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script),
            "-InputBase64", encoded, "-InteropRoot", str(interop)]
     sw_call_series.pause()  # 子进程可能超时，之后不得再等待 SOLIDWORKS
-    proc = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=600,
-                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    try:
+        proc = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=600,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except subprocess.TimeoutExpired as error:
+        raise SolidWorksConnectionError("SW_PACK_AND_GO_TIMEOUT", "pack_and_go", "PIA 子进程已超时，SOLIDWORKS 可能仍在写入目标文件夹；禁止自动重试或覆盖") from error
     if proc.returncode:
         raise RuntimeError((proc.stderr.strip() or proc.stdout.strip())[-2000:])
     return json.loads(proc.stdout.lstrip("\ufeff"))
@@ -1298,6 +1301,8 @@ def pack_and_go(
                     flatten=flatten,
                     runner=pia_runner,
                 )
+            except SolidWorksConnectionError:
+                raise  # 超时后 SOLIDWORKS 可能仍在写入，不得改用其他方式
             except Exception as pia_exc:
                 fallback_errors.append(f"csharp_pia: {pia_exc}")
         try:
