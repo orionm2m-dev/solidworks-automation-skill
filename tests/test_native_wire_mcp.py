@@ -22,6 +22,7 @@ NATIVE_TOOLS = {
     "solidworks_exclude_reviewed_bodies",
     "solidworks_set_face_appearance",
     "solidworks_add_face_decal",
+    "solidworks_inspect_decals",
     "solidworks_clear_decals",
 }
 

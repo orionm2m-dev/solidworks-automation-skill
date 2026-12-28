@@ -78,10 +78,12 @@ class DecalInput(Target):
     mirror_width: bool = False
     mirror_height: bool = False
     use_alpha: bool = False
+    print_area_mm: Optional[tuple[float,float,float,float,float,float]] = Field(default=None,description='Two opposite corners [x1,y1,z1,x2,y2,z2] of the area to print, in model coordinates, both on the face; any box parallel to the model axes, such as face_box_mm, works on a face parallel to a model plane if the picture is turned by 0, 90, 180 or 270 degrees. The sides of the area run along the picture: for a leaning picture give the corners of the leaning rectangle. The picture is stretched to the area: give it the proportions of the image. Flat faces only. Omit to fill the whole face.')
     picture_up: Optional[tuple[float,float,float]] = Field(default=None,description='Model direction the top of the picture points to, for example [0,1,0]; rotation_deg is added to it. Flat faces only. Omit to keep the default direction, returned as picture_up.')
     @model_validator(mode='after')
     def check(self):
         if any(abs(v)>10000 for v in self.point_mm): raise ValueError('Coordinate exceeds 10 m')
+        if self.print_area_mm is not None and (any(abs(v)>10000 for v in self.print_area_mm) or math.dist(self.print_area_mm[:3],self.print_area_mm[3:])<.1): raise ValueError('print_area_mm needs two different corners within 10 m')
         if self.picture_up is not None and not 1e-6<math.hypot(*self.picture_up)<1e6: raise ValueError('picture_up must be a non-zero direction')
         return self
 
@@ -181,11 +183,30 @@ def register_tools(mcp, connect, run_locked, response_enum):
         On curved faces and some flat ones (oblique to all model axes, tilted by almost 45 degrees, or with surface
         axes turned within the face) the direction cannot be told: SOLIDWORKS then chooses size and direction
         (placement "solidworks_fit"), picture_up is refused and nothing is corrected. Follow the warning and check a rendered view.
-        Add decals last: when a later feature changes the face, SOLIDWORKS moves, resizes or mirrors its decal
-        without an error; then clear the decals and add them again."""
+        print_area_mm puts the picture into a part of the face, for example where a coplanar neighbour has merged
+        with it; the position is read back, and an area beside the face is refused. picture_box_mm in the answer is the
+        box of the picture as SOLIDWORKS laid it, including any part that hangs over the face (see warning).
+        Add decals last: when a later feature changes the face, SOLIDWORKS keeps the size of the picture but moves it
+        to the middle of the changed face, and may mirror it, without an error. solidworks_inspect_decals shows that:
+        compare its picture_box_mm and mirrored with the ones returned here; if either differs, clear the decals and
+        add them again. picture_right and picture_up are the directions before mirroring."""
         path=Path(params.image_path)
         if not path.is_absolute() or not path.is_file() or path.suffix.lower() not in {'.png','.jpg','.jpeg','.bmp','.tif','.tiff'}: raise ValueError('Existing absolute image path required')
-        return run(params,'decal',feature_name=params.feature_name,point_mm=list(params.point_mm),image_path=str(path),rotation_deg=params.rotation_deg,mirror_width=params.mirror_width,mirror_height=params.mirror_height,use_alpha=params.use_alpha,picture_up=None if params.picture_up is None else list(params.picture_up))
+        return run(params,'decal',feature_name=params.feature_name,point_mm=list(params.point_mm),image_path=str(path),rotation_deg=params.rotation_deg,mirror_width=params.mirror_width,mirror_height=params.mirror_height,use_alpha=params.use_alpha,picture_up=None if params.picture_up is None else list(params.picture_up),print_area_mm=None if params.print_area_mm is None else list(params.print_area_mm))
+
+    @mcp.tool(name='solidworks_inspect_decals',annotations={'readOnlyHint':True,'destructiveHint':False})
+    def inspect_decals(params:Target)->str:
+        """读取当前零件每个贴图现在的实际位置，不修改、不保存。
+
+        One row per decal and face: decal_id (its present number: SOLIDWORKS numbers decals anew after one is
+        removed), hidden, use_alpha, image_path, feature_name and face_box_mm of the face, and where the picture lies
+        now: width_mm, height_mm, picture_center_mm, picture_box_mm, picture_right and picture_up as seen on the face
+        (after mirroring), mirrored, fills_face. Warnings: a picture in the middle of its face that does not fill it (a
+        later feature may have changed the face), a picture that hangs over the face or lies beside it. For a picture laid with
+        print_area_mm, and to notice a picture that SOLIDWORKS has mirrored, compare picture_box_mm and mirrored with
+        the answer of solidworks_add_face_decal. The place cannot be told on curved faces, on some slanted ones and
+        for decals laid by hand with projection, cylindrical or spherical mapping: check a rendered view."""
+        return run(params,'decals')
 
     @mcp.tool(name='solidworks_clear_decals',annotations={'readOnlyHint':False,'destructiveHint':True})
     def clear_decals(params:Target)->str:

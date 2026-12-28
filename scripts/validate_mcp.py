@@ -107,6 +107,7 @@ REQUIRED_TOOLS = {
     "solidworks_cam_export_geometry",
     "solidworks_inspect_reference_planes",
     "solidworks_inspect_native_geometry",
+    "solidworks_inspect_decals",
     "solidworks_build_round_sweeps",
     "solidworks_import_step_part",
     "solidworks_replace_component_preserving_transform",
