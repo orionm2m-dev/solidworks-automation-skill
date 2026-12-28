@@ -75,7 +75,7 @@ class Component:
 
 
 def scan(model, **kwargs):
-    return v.collect_decal_images(model, call, as_material=lambda decal: decal, **kwargs)
+    return v.collect_decal_images(model, call, lambda decal: decal.TextureFilename, **kwargs)
 
 
 def test_part_decals_report_missing_image_and_mask_files(tmp_path):
@@ -142,11 +142,13 @@ def test_scan_never_raises_and_reports_what_failed(tmp_path):
     result = scan(asm)
     assert result["missing"] == [missing]
     errors = result["scan"]["errors"]
+    assert result["scan"]["unread_decals"] == 1 and result["scan"]["unread_documents"] == 1
     assert any("GetDecals failed" in e for e in errors) and any("read failed" in e for e in errors)
 
     asm = Doc(str(tmp_path / "top.SLDASM"), kind=2, decals=[Decal(missing)], fail_components=True)
     result = scan(asm)
     assert result["missing"] == [missing] and "GetComponents failed" in result["scan"]["errors"][0]
+    assert result["scan"]["unread_documents"] == 1
 
     def exists(path):
         raise OSError("network path timed out")
@@ -156,13 +158,27 @@ def test_scan_never_raises_and_reports_what_failed(tmp_path):
     class NoModel:
         def GetType(self):
             raise RuntimeError("COM gone")
-    result = v.collect_decal_images(NoModel(), call)
+    result = v.collect_decal_images(NoModel(), call, None)
     assert result["missing"] == [] and result["scan"]["errors"]
 
 
-def test_decal_without_render_material_interface_is_read_directly():
-    decal = Decal("C:\\x.png")
-    assert v._render_material(decal) is decal  # QueryInterface unavailable: the decal's own dispatch is used
+def test_decal_images_are_asked_from_the_render_material_interface(tmp_path, monkeypatch):
+    from scripts import sw_early_text
+    asked, good, bad = [], Decal(), Decal()
+
+    def read_text(obj, library, iid, name):
+        asked.append((obj, library, iid, name))
+        if obj is bad:
+            raise OSError("no such interface")
+        return str(tmp_path / "gone.png")
+
+    monkeypatch.setattr(sw_early_text, "read_text", read_text)
+    reader = v.decal_image_reader(SimpleNamespace(RevisionNumber=lambda: "34.4.1"), call)
+    result = v.collect_decal_images(Doc(str(tmp_path / "p.SLDPRT"), decals=[good, bad]), call, reader)
+    assert asked == [(q, ("{83A33D31-27C5-11CE-BFD4-00400513BB57}", 34), "{D3BD935B-DFB4-4EDA-B03A-DA4EB2024F3F}", "TextureFilename")
+                     for q in (good, bad)]
+    assert result["missing"] == [str(tmp_path / "gone.png")]
+    assert result["scan"]["unread_decals"] == 1 and "no such interface" in result["scan"]["errors"][0]
 
 
 @pytest.mark.parametrize("stored,document,expected", [
@@ -323,6 +339,7 @@ def _render_setup(tmp_path, monkeypatch, decals, manager):
         return manager
 
     monkeypatch.setattr(v, "_addin_manager", addin_manager)
+    monkeypatch.setattr(v, "decal_image_reader", lambda sw_, call_: lambda decal: decal.TextureFilename)
     monkeypatch.setattr(r, "RenderLock", SlowLock)
     monkeypatch.setattr(r, "prepare", lambda pid: [])
     monkeypatch.setattr(r, "close_own", lambda pid: [])
@@ -355,6 +372,14 @@ def test_render_with_missing_decal_image_still_renders_and_warns(tmp_path, monke
     assert report["saved_file_unchanged"] is True and report["restore_errors"] == []
     for key in ("stale_renderers_closed", "leftover_renderer_closed", "before", "after", "files", "render_returned"):
         assert key in report
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="CreateTransform input is a Windows VARIANT")
+def test_render_says_when_the_decal_images_could_not_be_read(tmp_path, monkeypatch):
+    sw, model, args = _render_setup(tmp_path, monkeypatch, [BrokenDecal(), BrokenDecal()], Manager())
+    report = v.run_visualize_render(sw, model, **args)
+    assert report["status"] == "ok" and report["missing_decal_images"] == [] and report["decal_scan"]["unread_decals"] == 2
+    assert report["warnings"][0].startswith("The decal image files of 2 decal(s) could not be read")
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="CreateTransform input is a Windows VARIANT")
