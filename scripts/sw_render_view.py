@@ -3,7 +3,6 @@
 只改视图与显示首选项，导出后逐项恢复；不重建、不保存文档。
 """
 import math
-from itertools import product
 from pathlib import Path
 
 # 本机 swconst.tlb 核对过的枚举值。
@@ -83,9 +82,10 @@ def run_render_view(sw, model, *, process_id, expected_document_path, output_pat
                     perspective=True, display_mode="shaded", background_rgb=(255, 255, 255),
                     hide_reference_types=True, shadows=True, ambient_occlusion=True, realview=True):
     """导出一张展示位图并恢复全部视图状态；返回逐项回读的报告。"""
-    from scripts.sw_cam_feature_sketch import _call_method as call, _double_array, _point
+    from scripts.sw_cam_feature_sketch import _call_method as call, _double_array
     from scripts.sw_cam_thread import _file_hash
     from scripts.sw_operation_guard import absolute_document_path, _path_identity
+    from scripts.sw_view_frame import frame_box, frame_model
 
     if type(process_id) is not int or process_id <= 0:
         raise ValueError("Exact positive process_id required")
@@ -151,16 +151,10 @@ def run_render_view(sw, model, *, process_id, expected_document_path, output_pat
         if transform is None:
             raise ValueError("CreateTransform returned null")
         view.Orientation3 = transform
-        if box is None:
-            call(model, "ViewZoomtofit2")
-        else:
-            orientation = view.Orientation3
-            points = [_point(utility, [v / 1000.0 for v in corner], orientation)
-                      for corner in product(*[(box[i], box[i + 3]) for i in range(3)])]
-            region = [min(p[i] for p in points) for i in range(3)] + [max(p[i] for p in points) for i in range(3)]
-            if any(region[i] >= region[i + 3] for i in (0, 1)):
-                raise ValueError("Degenerate projected zoom region")
-            call(model, "ViewZoomTo2", *region)
+        # SaveBMP 以整个窗口为中心，SOLIDWORKS 的缩放只考虑可见部分，因此由 sw_view_frame 精确设置缩放与位置。
+        frame = (frame_model(model, utility, width, height) if box is None
+                 else frame_box(model, utility, box, width, height))
+        report["frame"] = {"scale": frame["scale"], "centre_view_mm": frame["centre_view_mm"]}
         call(model, "ClearSelection2", True)
         call(model, "GraphicsRedraw2")
         guard()
