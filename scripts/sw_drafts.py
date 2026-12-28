@@ -187,7 +187,8 @@ def run_draft(code: str, *, process_id: int, params: dict, timeout_seconds: floa
         if timed_out:
             result = {"status": "error", "error_code": "DRAFT_TIMEOUT",
                       "message": f"draft did not finish in {timeout_seconds:.0f} s and was stopped; SOLIDWORKS may "
-                                 "still be busy with the last API call — check it with solidworks_recover before going on"}
+                                 "still be busy with the last API call — check it with solidworks_recover before going on "
+                                 "(it also ends the series of API calls the draft had begun)"}
         elif result_path.exists():
             result = json.loads(result_path.read_text(encoding="utf-8"))
         else:
