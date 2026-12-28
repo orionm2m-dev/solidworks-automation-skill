@@ -1,7 +1,10 @@
 """BOM 与 Pack and Go 的无 COM 回归测试。"""
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from contextlib import nullcontext
+
+import pytest
 
 from scripts import sw_delivery
 
@@ -746,6 +749,26 @@ def test_pack_and_go_rejects_pia_report_from_another_process(tmp_path, monkeypat
 
     assert report["backend"] != "csharp_pia"
     assert any("csharp_pia" in item and "PID" in item for item in report["fallback_errors"])
+
+
+def test_pack_and_go_stops_when_the_pia_child_timed_out(tmp_path, monkeypatch):
+    """@brief 子进程被终止后 SOLIDWORKS 可能仍在写入目标文件夹：不得改用其他方式或复制文件。"""
+    monkeypatch.setattr(sw_delivery, "_comtypes_pack_and_go", lambda *_a, **_k: pytest.fail("second backend"))
+    source, sub, leaf = _three_level_tree(tmp_path)
+    model = FakeRecordingDependencyAssembly(source, [], [sub], [leaf])
+    model.Extension = FakeNoPackageExtension(source)
+    (tmp_path / "sw").mkdir()
+    (tmp_path / "sw" / "SolidWorks.Interop.sldworks.dll").touch()
+    monkeypatch.setattr("scripts.cad_installation.discover_installation",
+                        lambda _name: {"executable": str(tmp_path / "sw" / "SLDWORKS.exe")})
+
+    def timed_out(cmd, **_options):
+        raise subprocess.TimeoutExpired(cmd, 600)
+
+    monkeypatch.setattr(subprocess, "run", timed_out)
+    with pytest.raises(sw_delivery.SolidWorksConnectionError, match="SW_PACK_AND_GO_TIMEOUT"):
+        sw_delivery.pack_and_go(model, tmp_path / "package", sw=SimpleNamespace(GetProcessID=lambda: 77))
+    assert not [p for p in (tmp_path / "package").rglob("*") if p.is_file()]
 
 
 def test_pack_and_go_without_sw_skips_pia_backend(tmp_path, monkeypatch):
