@@ -390,20 +390,13 @@ class PhaseClock:
         return result
 
 
-def _as_render_material(decal):
-    """An IDecal object also implements IRenderMaterial, which holds the decal image path (TextureFilename)."""
-    import pythoncom
-    import pywintypes
-    from win32com.client import Dispatch
-    ole = getattr(decal, "_oleobj_", decal)
-    return Dispatch(ole.QueryInterface(pywintypes.IID(RENDER_MATERIAL_IID), pythoncom.IID_IDispatch))
-
-
-def _render_material(decal):
-    try:
-        return _as_render_material(decal)
-    except Exception:  # noqa: BLE001 - the decal's own dispatch is tried next; a failed read is reported there
-        return decal
+def decal_image_reader(sw, call):
+    """Function that gives the image file of a decal: IRenderMaterial.TextureFilename, unknown to the decal's own IDispatch."""
+    def read(decal):
+        from scripts.sw_early_text import SLDWORKS_TYPELIB_ID, read_text
+        major = int(str(call(sw, "RevisionNumber")).split(".")[0])
+        return read_text(decal, (SLDWORKS_TYPELIB_ID, major), RENDER_MATERIAL_IID, "TextureFilename")
+    return read
 
 
 def _resolve_image_path(path, document_path):
@@ -415,15 +408,17 @@ def _resolve_image_path(path, document_path):
     return ntpath.join(folder, path) if folder and not drive else path
 
 
-def collect_decal_images(model, call, *, as_material=_render_material, exists=os.path.isfile):
+def collect_decal_images(model, call, image_path, *, exists=os.path.isfile):
     """Image files used by the decals of the document and, for an assembly, of its loaded component documents.
 
     Read-only and never raises: a failed read goes to scan["errors"] and the scan goes on. Returns
     {"images": [...], "missing": [...], "scan": {...}}; "missing" lists the stored paths of image and mask files
-    that are not on this PC, counting only decals that are not hidden."""
+    that are not on this PC, counting only decals that are not hidden; scan["unread_decals"] counts the decals whose
+    files could not be read and scan["unread_documents"] the documents and components whose decals could not be listed:
+    an empty "missing" says nothing about them."""
     limits = DECAL_SCAN_LIMITS
-    scan = {"documents_scanned": 0, "decals": 0, "hidden_decals": 0, "components_not_loaded": 0,
-            "components_suppressed": 0, "documents_with_decals": [], "truncated": False, "errors": []}
+    scan = {"documents_scanned": 0, "decals": 0, "hidden_decals": 0, "unread_decals": 0, "unread_documents": 0,
+            "components_not_loaded": 0, "components_suppressed": 0, "documents_with_decals": [], "truncated": False, "errors": []}
     images, checked = {}, {}
 
     def error(where, exc):
@@ -452,8 +447,10 @@ def collect_decal_images(model, call, *, as_material=_render_material, exists=os
                     seen.add(key)
                     documents.append(document)
                 except Exception as exc:  # noqa: BLE001
+                    scan["unread_documents"] += 1
                     error("component", exc)
     except Exception as exc:  # noqa: BLE001
+        scan["unread_documents"] += 1
         error("components", exc)
     if len(documents) > limits["documents"]:
         documents, scan["truncated"] = documents[:limits["documents"]], True
@@ -465,6 +462,7 @@ def collect_decal_images(model, call, *, as_material=_render_material, exists=os
             extension = document.Extension
             decals = list(call(extension, "GetDecals") or ())
         except Exception as exc:  # noqa: BLE001
+            scan["unread_documents"] += 1
             error(path or "document", exc)
             continue
         scan["documents_scanned"] += 1
@@ -485,10 +483,11 @@ def collect_decal_images(model, call, *, as_material=_render_material, exists=os
             try:
                 hidden = bool(decal.Hidden)
                 scan["hidden_decals"] += hidden
-                files = [("image", text(as_material(decal).TextureFilename))]
+                files = [("image", text(image_path(decal)))]
                 if decal.MaskType == DECAL_MASK_IMAGE_FILE:
                     files.append(("mask", text(decal.MaskFilename)))
             except Exception as exc:  # noqa: BLE001
+                scan["unread_decals"] += 1
                 error(f"{path}: decal", exc)
                 continue
             for role, stored in files:
@@ -646,7 +645,7 @@ def _render(sw, model, *, process_id, expected_document_path, output_dir, job_na
     with clock.phase("document_check"):
         before = guard()
     with clock.phase("decal_scan"):
-        decals = collect_decal_images(model, call)
+        decals = collect_decal_images(model, call, decal_image_reader(sw, call))
     addin = {}
     with clock.phase("addin_load"):
         manager = _addin_manager(sw, call, addin)
@@ -676,6 +675,11 @@ def _render(sw, model, *, process_id, expected_document_path, output_dir, job_na
         warnings.append(f"{len(decals['missing'])} decal image file(s) not found on this PC; those decals "
                         "may be missing from the render: " + "; ".join(decals["missing"][:5])
                         + (" ..." if len(decals["missing"]) > 5 else ""))
+    unread = [f"{decals['scan'][key]} {what}" for key, what in (("unread_decals", "decal(s)"), ("unread_documents", "document(s)"))
+              if decals["scan"][key]]
+    if unread:
+        warnings.append(f"The decal image files of {' and '.join(unread)} could not be read, so missing files among them are "
+                        "not reported (see decal_scan.errors): check the decals in the picture")
     if not perspective:
         warnings.append(PERSPECTIVE_WARNING)
     if warnings:
