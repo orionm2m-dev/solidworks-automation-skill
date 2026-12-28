@@ -5501,6 +5501,7 @@ def _cam_target(params):
     """在 CAM 访问前拒绝未绑定进程、缺失文档目标或不完整的注册表发现。"""
     from scripts.sw_cam_installation import discover_cam_installations
     from scripts.sw_cam import select_registration
+    from scripts.sw_call_series import pause as pause_series
     if _selected_process_id is None:
         raise ValueError("Connect to an explicit SOLIDWORKS process before CAM inspection")
     if not params.expected_document_path and not params.expected_document_title:
@@ -5510,7 +5511,7 @@ def _cam_target(params):
         raise ValueError("CAM registration discovery has errors; inspect installation report first")
     registration = select_registration(inventory, params.addin_clsid)
     sw, model = _active_model_required(params)
-    call_series.pause()  # 加载项在自己的窗口中模拟与播放，未在 CommandInProgress 下验证过
+    pause_series()  # 加载项在自己的窗口中模拟与播放，未在 CommandInProgress 下验证过
     # 版本专用加载项必须与已经绑定的 SOLIDWORKS 主版本相符。
     year = int(str(get_com_member(sw, "RevisionNumber")).split(".")[0]) + 1992
     registered_year = re.search(r"SOLIDWORKS (20\d{2})", registration["registry_key"], re.IGNORECASE)
