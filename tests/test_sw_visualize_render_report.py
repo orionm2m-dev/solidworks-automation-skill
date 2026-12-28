@@ -1,4 +1,6 @@
 """Visualize render report: time per phase and decal image files missing on this PC (fakes, no SOLIDWORKS)."""
+import math
+import re
 import sys
 import time
 from pathlib import Path
@@ -685,11 +687,13 @@ class CameraFeature:
 class CameraDoc:
     """Document with one user camera; InsertCamera adds a second one."""
 
+    angle = None  # a fixed angle, whatever the scale
+
     def __init__(self, deletes=True):
         self.folder = CameraFeature("Lights", self, "EnvFolder")
         self.folder.children.append(CameraFeature("Camera1", self))
         self.selected, self.deletes, self.Extension = None, deletes, self
-        self.ActiveView = SimpleNamespace(Camera=None, SetCameraByName=self._leave)
+        self.ActiveView = SimpleNamespace(Camera=None, SetCameraByName=self._leave, Scale2=2.0)
 
     def _leave(self, name):
         self.ActiveView.Camera = None
@@ -704,7 +708,9 @@ class CameraDoc:
     def InsertCamera(self):
         self.folder.children.append(CameraFeature("Camera2", self))
         place = {}
-        camera = SimpleNamespace(FieldOfViewAngle=FOV, AspectRatio=ASPECT, TargetPointPosition=None,
+        # SOLIDWORKS 2026 in a perspective view: tan(angle / 2) is inversely proportional to the scale of the view
+        angle = 2 * math.atan(2 * math.tan(FOV / 2) / self.ActiveView.Scale2) if self.angle is None else self.angle
+        camera = SimpleNamespace(FieldOfViewAngle=angle, AspectRatio=ASPECT, TargetPointPosition=None,
                                  SetPositionCartesian=lambda *xyz: place.update(xyz=xyz),
                                  GetPosition=lambda: SimpleNamespace(ArrayData=place["xyz"]))
         return camera
@@ -723,16 +729,46 @@ def _camera(doc):
 def test_temporary_camera_is_aimed_and_only_it_is_deleted():
     doc = CameraDoc()
     camera = _camera(doc)
-    fov, aspect = camera.insert()
+    fov, aspect = camera.insert(math.degrees(FOV))
+    assert doc.ActiveView.Scale2 == 2.0  # already the wanted angle
     camera.aim(v.camera_frame([0, 0, 0, 10, 10, 10], v.view_rotation_data(0, 0), 400, 400, fov, aspect))
     assert doc.ActiveView.Camera is camera.camera
     camera.remove()
     assert doc.ActiveView.Camera is None and [c.Name for c in doc.folder.children] == ["Camera1"]
 
 
+@pytest.mark.parametrize("scale", [0.7, 2.0, 5.5])
+def test_the_angle_does_not_depend_on_the_scale_of_the_view(scale):
+    doc = CameraDoc()
+    doc.ActiveView.Scale2 = scale
+    camera = _camera(doc)
+    fov, _ = camera.insert(16)
+    assert math.degrees(fov) == pytest.approx(16, abs=1e-9)
+    assert [c.Name for c in doc.folder.children] == ["Camera1", "Camera2"]  # the first try is gone
+    camera.remove()
+    assert [c.Name for c in doc.folder.children] == ["Camera1"]
+
+
+def test_an_angle_solidworks_does_not_give_is_returned_as_it_is():
+    doc = CameraDoc()
+    doc.angle = FOV
+    assert _camera(doc).insert(16)[0] == FOV
+
+
+@pytest.mark.parametrize("values, text", [({"fov_deg": 20}, "needs zoom_box_mm"),
+                                          ({"fov_deg": 4.9, "zoom_box_mm": [0, 0, 0, 1, 1, 1]}, "5..90")])
+def test_field_of_view_is_checked_before_the_document(tmp_path, values, text):
+    document = tmp_path / "p.SLDPRT"
+    document.write_bytes(b"x")
+    if sys.platform == "win32":
+        with pytest.raises(ValueError, match=re.escape(text)):
+            v._render(object(), object(), process_id=1, expected_document_path=str(document), output_dir=str(tmp_path),
+                      job_name="j", **values)
+
+
 def test_camera_that_cannot_be_deleted_is_named():
     camera = _camera(CameraDoc(deletes=False))
-    camera.insert()
+    camera.insert(math.degrees(FOV))
     with pytest.raises(RuntimeError, match="Camera2"):
         camera.remove()
 
@@ -777,7 +813,8 @@ def test_failed_render_still_reports_what_could_not_be_restored(tmp_path, monkey
         def __init__(self, *a):
             pass
 
-        def insert(self):
+        def insert(self, fov_deg):
+            order.append(fov_deg)
             return FOV, ASPECT
 
         def aim(self, frame):
@@ -793,4 +830,41 @@ def test_failed_render_still_reports_what_could_not_be_restored(tmp_path, monkey
     with pytest.raises(RuntimeError) as e:
         v.run_visualize_render(sw, model, zoom_box_mm=[0, 0, 0, 10, 10, 10], **args)
     assert "Camera2" in e.value.cleanup_report["restore_errors"][0]
-    assert order == ["leave", "aim"] and model.ActiveView.Camera is mine
+    assert order == ["leave", 16.0, "aim"] and model.ActiveView.Camera is mine
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="CreateTransform input is a Windows VARIANT")
+def test_perspective_of_the_users_camera_is_not_taken_for_that_of_the_view(tmp_path, monkeypatch):
+    """SOLIDWORKS 2026: HasPerspective answers for the active camera; without it the view here has no perspective."""
+    sw, model, args = _render_setup(tmp_path, monkeypatch, [], Manager(image=False))
+    seen, mine = [], object()
+
+    class CameraView(View):
+        Camera = mine
+
+        def HasPerspective(self):
+            return self.Camera is not None or self.perspective
+
+        def SetCameraByName(self, name):
+            self.Camera = None
+
+    class Camera:
+        def __init__(self, *a):
+            pass
+
+        def insert(self, fov_deg):
+            seen.append(model.ActiveView.perspective)
+            return math.radians(fov_deg), ASPECT
+
+        def aim(self, frame):
+            pass
+
+        def remove(self):
+            pass
+
+    model.ActiveView = CameraView()
+    monkeypatch.setattr(v, "TemporaryCamera", Camera)
+    with pytest.raises(RuntimeError):
+        v.run_visualize_render(sw, model, zoom_box_mm=[0, 0, 0, 10, 10, 10], **args)
+    assert seen == [True]  # on while the temporary camera is inserted
+    assert model.ActiveView.perspective is False and model.ActiveView.Camera is mine

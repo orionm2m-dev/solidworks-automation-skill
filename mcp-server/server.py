@@ -19082,7 +19082,9 @@ class SolidWorksVisualizeRenderInput(ActiveDocumentInput):
     yaw_deg: float = Field(default=20.0, ge=-180, le=180, allow_inf_nan=False, description="Camera turn to the right of the front view, degrees.")
     pitch_deg: float = Field(default=12.0, ge=-180, le=180, allow_inf_nan=False, description="Camera elevation above the front view, degrees.")
     zoom_box_mm: Optional[list[float]] = Field(default=None, min_length=6, max_length=6,
-        description="Model XYZ millimetres: xmin,ymin,zmin,xmax,ymax,zmax; the whole box fits inside the frame, centred. Uses a temporary SOLIDWORKS camera (perspective; its field of view is chosen by SOLIDWORKS and reported in camera.fov_deg) that is deleted afterwards; the document is not saved but becomes marked as modified. Needs pitch_deg within -89..89. Omit to fit the whole model, which leaves the document untouched.")
+        description="Model XYZ millimetres: xmin,ymin,zmin,xmax,ymax,zmax; the whole box fits inside the frame, centred. Uses a temporary SOLIDWORKS camera (always perspective, field of view fov_deg) that is deleted afterwards; the document is not saved but becomes marked as modified. Needs pitch_deg within -89..89. Omit to fit the whole model, which leaves the document untouched.")
+    fov_deg: Optional[float] = Field(default=None, ge=5, le=90, allow_inf_nan=False,
+        description="With zoom_box_mm only: vertical field of view of the camera, degrees; default 16. It belongs to the 11:8.5 frame of the camera: a picture wider than that is cut in height and covers less (11.7 deg at 1920 x 1080). The same box and angle give the same frame on every run; a smaller angle looks flatter. To repeat an older frame, pass its camera.fov_deg.")
     perspective: bool = Field(default=True, description="No effect on the frame: the add-in renders the same perspective image for true and false (checked on SOLIDWORKS 2026).")
     hide_reference_types: bool = True
     timeout_seconds: int = Field(default=1200, ge=60, le=7200, strict=True,
