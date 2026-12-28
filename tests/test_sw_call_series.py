@@ -9,19 +9,29 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "mcp-server"))
 import server  # noqa: E402
+from scripts import sw_call_series as series  # noqa: E402
+
+
+GONE, REJECTED = -2147023174, -2147418111      # процесс завершился; открыто меню или окно
+
+
+class ComError(Exception):
+    def __init__(self, hresult):
+        super().__init__(hresult, "text", None, None)
+        self.hresult = hresult
 
 
 class SolidWorks:
-    """Помнит каждую запись признака; refuse — запись не проходит (процесс завершился)."""
+    """Помнит каждую запись признака; refuse — код ошибки, times — сколько раз подряд снятие не проходит."""
 
-    def __init__(self, pid=11, refuse=False):
-        self.__dict__.update(GetProcessID=pid, refuse=refuse, written=[], exits=0)
+    def __init__(self, pid=11, refuse=None, times=10 ** 6):
+        self.__dict__.update(GetProcessID=pid, refuse=refuse, times=times, written=[])
 
     def __setattr__(self, name, value):
         assert name == "CommandInProgress"
         self.written.append(value)
-        if self.refuse:
-            raise RuntimeError("RPC server is unavailable")
+        if self.refuse and not value and self.written.count(False) <= self.times:
+            raise ComError(self.refuse)
 
 
 @pytest.fixture
@@ -38,8 +48,9 @@ def bound(monkeypatch):
     monkeypatch.setenv("SOLIDWORKS_MCP_PROCESS_ID", "0")  # сервер меняет переменную, после теста она вернётся
     monkeypatch.delenv("SOLIDWORKS_MCP_CALL_SERIES", raising=False)
     monkeypatch.setattr(server, "_runtime_identity", SimpleNamespace(assert_current=lambda: {}))
+    monkeypatch.setattr(series.time, "sleep", lambda _s: None)
     yield bind
-    assert server._call_series == {}
+    assert series._active == {} and series._paused is False
 
 
 def call(operation):
@@ -85,17 +96,75 @@ def test_every_process_of_one_call_is_released(bound):
     assert first.written == second.written == [True, False]
 
 
-def test_refused_flag_does_not_change_the_answer(bound):
-    sw = bound(SolidWorks(refuse=True))
-    assert call(lambda: server.connect_solidworks() and {"status": "ok"})["status"] == "ok"
+def _connected():
+    server.connect_solidworks()
+    return {"status": "ok"}
+
+
+def test_finished_process_is_not_asked_again(bound):
+    sw = bound(SolidWorks(refuse=GONE))
+    answer = call(_connected)
+    assert answer["status"] == "ok" and "command_in_progress_left" not in answer
     assert sw.written == [True, False]
+
+
+def test_busy_solidworks_is_asked_again(bound):
+    sw = bound(SolidWorks(refuse=REJECTED, times=3))
+    assert "command_in_progress_left" not in call(_connected)
+    assert sw.written == [True] + [False] * 4
+
+
+def test_flag_that_stays_on_is_reported_and_taken_off_by_the_next_call(bound):
+    sw = bound(SolidWorks(refuse=REJECTED, times=series.RETRIES))
+    answer = call(_connected)
+    assert answer["status"] == "ok" and answer["command_in_progress_left"]["process_ids"] == [11]
+    assert "command_in_progress_left" not in call(_connected)
+    assert sw.written[-2:] == [True, False]
+
+
+def test_nothing_is_written_after_a_child_process_was_stopped(bound, monkeypatch, tmp_path):
+    """Дочерний процесс снят по времени, SolidWorks ещё занят: любая запись ждала бы вместе с ним."""
+    import subprocess
+    from scripts import sw_native_wire
+    sw, at_start = bound(SolidWorks()), []
+
+    def run(*_args, **_kwargs):
+        at_start.extend(sw.written)
+        raise subprocess.TimeoutExpired("child", 1)
+
+    target = tmp_path / "part.SLDPRT"
+    (tmp_path / "SolidWorks.Interop.sldworks.dll").write_bytes(b"")
+    monkeypatch.setattr("scripts.sw_connect.get_com_member",
+                        lambda _obj, name, *_a: {"ActiveDoc": object(), "GetPathName": str(target), "GetProcessID": 11}[name])
+    monkeypatch.setattr("scripts.cad_installation.discover_installation", lambda _n: {"executable": str(tmp_path / "SLDWORKS.exe")})
+    monkeypatch.setattr(sw_native_wire.subprocess, "run", run)
+
+    def op():
+        server.connect_solidworks()
+        try:
+            sw_native_wire.invoke_native(sw, str(target), "x")
+        except subprocess.TimeoutExpired:
+            server.connect_solidworks()                 # повторное подключение в том же вызове признак не возвращает
+            raise
+
+    assert call(op)["status"] == "error"
+    assert at_start == [True, False] == sw.written
+
+
+@pytest.mark.parametrize("path, launch", [("sw_drafts.py", "subprocess.Popen(["), ("sw_native_wire.py", "subprocess.run(["),
+                                          ("sw_pack_rename.py", "subprocess.run(cmd"), ("sw_frame_cut.py", "subprocess.run(["),
+                                          ("sw_delivery.py", "subprocess.run(")])
+def test_every_child_process_starts_after_a_pause(path, launch):
+    text = (Path(series.__file__).parent / path).read_text(encoding="utf-8")
+    parts = text.split(launch)
+    assert len(parts) > 1 and all("sw_call_series.pause()" in part[-900:] for part in parts[:-1])
 
 
 @pytest.mark.parametrize("value, written", [("0", []), (" 0 ", []), ("1", [True, False]), ("", [True, False])])
 def test_switch(bound, monkeypatch, value, written):
     sw = bound(SolidWorks())
     monkeypatch.setenv("SOLIDWORKS_MCP_CALL_SERIES", value)
-    call(lambda: server.connect_solidworks() and {"status": "ok"})
+    call(_connected)
     assert sw.written == written
 
 

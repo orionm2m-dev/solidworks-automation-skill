@@ -76,6 +76,8 @@ def copy_named_document_set(sw, model, entries, dry_run=True):
     script=Path(__file__).with_suffix('.ps1')
     cmd=['powershell.exe','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',str(script),
          '-InputBase64',encoded,'-InteropRoot',str(interop)]
+    from scripts import sw_call_series
+    sw_call_series.pause()  # 子进程可能超时，之后不得再等待 SOLIDWORKS
     proc=subprocess.run(cmd,capture_output=True,encoding='utf-8',errors='replace',timeout=240,
                         creationflags=subprocess.CREATE_NO_WINDOW)
     if proc.returncode:raise RuntimeError(proc.stderr.strip() or proc.stdout.strip())

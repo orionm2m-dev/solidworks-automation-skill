@@ -142,6 +142,9 @@ def run_draft(code: str, *, process_id: int, params: dict, timeout_seconds: floa
                                        "draft": str(folder / "draft.py"), "result": str(result_path),
                                        "log": str(log_path)}, ensure_ascii=False), encoding="utf-8")
         env = dict(os.environ, PYTHONPATH=str(ROOT), PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
+        from scripts import sw_call_series
+
+        sw_call_series.pause()  # the runner may be stopped while SOLIDWORKS is busy: nothing may wait for it afterwards
         started = time.monotonic()
         with open(folder / "runner.out", "wb") as out:
             proc = subprocess.Popen([python or sys.executable, "-m", "scripts.sw_drafts", "--runner", str(request)],
@@ -279,9 +282,18 @@ def _runner_main(request_path: str) -> int:
             import pythoncom
 
             pythoncom.CoInitialize()
+            from scripts import sw_call_series
             from scripts.sw_connect import _connect_process
 
-            result = execute(request, lambda pid: _connect_process(pid, allow_aliases=False)[0], log_line)
+            def connect(pid):
+                sw = _connect_process(pid, allow_aliases=False)[0]
+                sw_call_series.begin(pid, sw)
+                return sw
+
+            try:
+                result = execute(request, connect, log_line)
+            finally:
+                sw_call_series.finish()
         except Exception as exc:  # noqa: BLE001 - the draft's own error goes back to the caller
             result = {"status": "error", "error_code": "DRAFT_FAILED", "message": f"{type(exc).__name__}: {exc}",
                       "traceback": traceback.format_exc()[-4000:]}

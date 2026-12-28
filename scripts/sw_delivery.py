@@ -16,6 +16,7 @@ import pywintypes
 from win32com.client import gencache
 
 try:
+    from . import sw_call_series
     from .sw_connect import (
         connect_solidworks, get_com_member, get_sw_version, _LaunchGuard, SolidWorksConnectionError,
         close_owned_solidworks,
@@ -24,6 +25,7 @@ try:
     from .sw_document_data import read_custom_property
     from .sw_preflight import import_com_dependencies
 except ImportError:
+    import sw_call_series
     from sw_connect import (
         connect_solidworks, get_com_member, get_sw_version, _LaunchGuard, SolidWorksConnectionError,
         close_owned_solidworks,
@@ -864,6 +866,7 @@ def _run_pia_pack_script(payload: dict[str, Any]) -> dict[str, Any]:
     script = Path(__file__).with_name("sw_pack_native.ps1")
     cmd = ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script),
            "-InputBase64", encoded, "-InteropRoot", str(interop)]
+    sw_call_series.pause()  # 子进程可能超时，之后不得再等待 SOLIDWORKS
     proc = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=600,
                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if proc.returncode:
@@ -1053,6 +1056,7 @@ def _comtypes_pack_and_go(
         "dependencies": dependencies,
     }
     worker_script = Path(__file__).resolve().parent / "sw_delivery_comtypes_worker.py"
+    sw_call_series.pause()  # 子进程可能超时，之后不得再等待 SOLIDWORKS
     try:
         completed = subprocess.run(
             [sys.executable, str(worker_script)],

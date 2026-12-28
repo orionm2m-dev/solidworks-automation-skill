@@ -61,6 +61,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from scripts.sw_preflight import missing_com_dependencies, solidworks_installed  # noqa: E402
+from scripts import sw_call_series as call_series  # noqa: E402
 from scripts.sw_operation_guard import (  # noqa: E402
     SolidWorksDocumentMismatch, absolute_document_path, check_document_target, solidworks_operation_lock,
 )
@@ -239,33 +240,6 @@ mcp = FastMCP(
 
 _sw_lock = threading.RLock()
 _selected_process_id: Optional[int] = None
-_call_series: dict[int, Any] = {}  # PID → 本次工具调用中已置 CommandInProgress 的 SldWorks
-
-
-def _begin_call_series(process_id, sw):
-    """告诉 SOLIDWORKS 外部程序正在连续调用 API，由 _run_locked 在工具结束时撤销。
-
-    SOLIDWORKS 2026 实测：不置 CommandInProgress 时，每次进程外 COM 调用约 7–10 ms，置位后约 1.5–2 ms；
-    三个草图加拉伸由 6.0 s 降到 3.5 s。环境变量 SOLIDWORKS_MCP_CALL_SERIES=0 可关闭。
-    """
-    if (_lock_state["acquired_at"] is None or process_id in _call_series
-            or os.environ.get("SOLIDWORKS_MCP_CALL_SERIES", "1").strip() == "0"):
-        return
-    _call_series[process_id] = sw  # 先登记：即使置位途中出错，结束时也会撤销
-    try:
-        sw.CommandInProgress = True
-    except Exception:
-        pass  # 仅影响速度
-
-
-def _end_call_series():
-    """撤销 CommandInProgress。总是写 False 而不恢复旧值：上一个服务进程若中途被终止，旧值会一直是 True。"""
-    while _call_series:
-        _process_id, sw = _call_series.popitem()
-        try:
-            sw.CommandInProgress = False
-        except Exception:
-            pass  # 进程已退出
 
 
 def connect_solidworks(*args, **kwargs):
@@ -282,7 +256,8 @@ def connect_solidworks(*args, **kwargs):
     # 仅成功连接后更新；嵌套构建器和子进程也继承同一个目标。
     _selected_process_id = actual
     os.environ["SOLIDWORKS_MCP_PROCESS_ID"] = str(actual)
-    _begin_call_series(actual, result[0])
+    if _lock_state["acquired_at"] is not None:  # 由 _run_locked 在工具结束时撤销
+        call_series.begin(actual, result[0])
     return result
 
 
@@ -5015,7 +4990,11 @@ def _run_locked(operation, response_format: ResponseFormat, load_automation: boo
             try:
                 payload = operation()
             finally:
-                _end_call_series()  # 仍持有同一 PID 的跨进程锁
+                series_left = call_series.finish()
+            if series_left and isinstance(payload, dict):
+                payload.setdefault("command_in_progress_left", {"process_ids": series_left, "note":
+                    "SOLIDWORKS was busy (an open menu or dialog) and refused to end the series of API calls; until the "
+                    "next tool call it updates its window less often"})
             if (load_automation or desktop_guard) and isinstance(payload, dict):
                 payload.setdefault('runtime_identity', identity)
             if load_automation and _selected_process_id is not None and isinstance(payload, dict):
@@ -5531,6 +5510,7 @@ def _cam_target(params):
         raise ValueError("CAM registration discovery has errors; inspect installation report first")
     registration = select_registration(inventory, params.addin_clsid)
     sw, model = _active_model_required(params)
+    call_series.pause()  # 加载项在自己的窗口中模拟与播放，未在 CommandInProgress 下验证过
     # 版本专用加载项必须与已经绑定的 SOLIDWORKS 主版本相符。
     year = int(str(get_com_member(sw, "RevisionNumber")).split(".")[0]) + 1992
     registered_year = re.search(r"SOLIDWORKS (20\d{2})", registration["registry_key"], re.IGNORECASE)
@@ -8820,8 +8800,8 @@ def solidworks_set_appearance(params: SolidWorksSetAppearanceInput) -> str:
     SOLIDWORKS and in Visualize. On a feature it also replaces appearances of its faces, which would hide it.
     A feature color covers only the faces of that feature: later features and cuts without their own color show the
     document color, and a face merged flush with an earlier feature stays with that feature. target=document colors
-    the whole part, including features added later, except features and faces that have their own color: recolor those
-    with target=feature. The document is marked modified, not saved."""
+    the whole part, including features added later, except features, bodies and faces that have their own color: recolor
+    features with target=feature, faces with target=feature and library_appearance=color.p2m. The document is marked modified, not saved."""
 
     def op():
         from scripts.sw_cam_feature_sketch import _call_method as call
@@ -9873,7 +9853,7 @@ def solidworks_exit_empty_session(params: SolidWorksExitEmptySessionInput) -> st
             raise ValueError("Bind this server to the process first: solidworks_connect(process_id=...)")
         from scripts.sw_exit_empty import exit_empty_session
         sw, _previous = connect_solidworks(wait_seconds=1, process_id=params.process_id)
-        _end_call_series()  # ExitApp 之后不再调用 COM
+        call_series.pause()  # ExitApp 之后不再调用 COM
         result = exit_empty_session(sw, params.process_id, wait_seconds=params.wait_seconds,
                                     startup_receipt_path=params.startup_receipt_path)
         if result.get("process_exit_verified"):

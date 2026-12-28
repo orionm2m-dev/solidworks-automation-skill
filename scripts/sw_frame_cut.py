@@ -40,6 +40,8 @@ def create_frame_cut(sw, model, spec):
     interop=next(p for p in (install/"api/redist",install) if (p/"SolidWorks.Interop.sldworks.dll").is_file())
     request={"process_id":int(get(sw,"GetProcessID")),"source":str(get(model,"GetPathName")),"spec":spec.model_dump()}
     payload=base64.b64encode(json.dumps(request).encode("utf-8")).decode("ascii")
+    from scripts import sw_call_series
+    sw_call_series.pause()  # 子进程可能超时，之后不得再等待 SOLIDWORKS
     proc=subprocess.run(["powershell.exe","-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-File",str(Path(__file__).with_suffix(".ps1")),"-InputBase64",payload,"-InteropRoot",str(interop)],capture_output=True,encoding="utf-8",errors="replace",timeout=180,creationflags=subprocess.CREATE_NO_WINDOW)
     if proc.returncode:
         raise RuntimeError(proc.stderr.strip() or proc.stdout.strip())
