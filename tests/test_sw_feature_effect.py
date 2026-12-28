@@ -13,6 +13,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "mcp-server"))
 import server  # noqa: E402
 
 
+CALL = sw_feature_effect.pythoncom.DISPATCH_METHOD | sw_feature_effect.pythoncom.DISPATCH_PROPERTYGET
+
+
 def _member(obj, name, *args):
     member = getattr(obj, name)
     return member(*args) if callable(member) else member
@@ -28,8 +31,8 @@ class Body:
         assert name == "Name"
         return 7
 
-    def Invoke(self, dispid, _lcid, _flags, _want):
-        assert dispid == 7
+    def Invoke(self, dispid, _lcid, flags, want):
+        assert (dispid, flags, want) == (7, CALL, True)     # без want pywin32 отдаёт None
         return self.Name
 
 
@@ -50,8 +53,8 @@ class Model:
         assert name == "GetBodies2"
         return 5
 
-    def Invoke(self, dispid, _lcid, _flags, _want, kind, visible_only):
-        assert (dispid, kind, visible_only) == (5, 0, False)
+    def Invoke(self, dispid, _lcid, flags, want, kind, visible_only):
+        assert (dispid, flags, want, kind, visible_only) == (5, CALL, True, 0, False)
         return tuple(self.bodies) or None
 
     def GetMassProperties(self):
@@ -109,6 +112,24 @@ def test_small_real_change_without_own_faces_is_not_called_unchanged():
     state = solid_state(Model(Body("A", 4, 1e6)))
     assert feature_effect(Model(Body("B", 4, 1e6 + 10)), Feature(0), state) == ({}, None)
     assert feature_effect(Model(Body("B", 4, 1e6 + 1e-4)), Feature(0), state)[0] == {"material_changed": False}
+
+
+def test_small_change_of_a_large_part_is_not_called_unchanged():
+    """Плита 2000×1000×10 мм, точно заполненная пустота Ø1×0,7 мм: у бобышки своих граней нет."""
+    void = 0.549779
+    state = solid_state(Model(Body("A", 4, 2e7 - void)))
+    assert feature_effect(Model(Body("B", 4, 2e7)), Feature(0), state) == ({}, None)
+
+
+def test_bodies_without_mass_properties_give_no_verdict():
+    class Unmeasured(Model):
+        def GetMassProperties(self):
+            return None
+
+    model = Unmeasured(Body("A", 3, 1.0))
+    assert solid_state(model) is None
+    assert feature_effect(model, Feature(0), {"names": ["A"], "size": (0.0, 0.0)}) == ({}, None)
+    assert solid_state(Unmeasured()) == {"names": [], "size": (0.0, 0.0)}
 
 
 def test_unreadable_bodies_give_no_verdict():
