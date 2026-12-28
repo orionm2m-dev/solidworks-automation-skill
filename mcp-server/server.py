@@ -4939,6 +4939,12 @@ def _tool_error(exc: Exception, response_format: ResponseFormat = ResponseFormat
     return _result(payload, response_format)
 
 
+def _series_left_note(process_ids):
+    return {"command_in_progress_left": {"process_ids": process_ids, "note":
+            "SOLIDWORKS was busy (an open menu or dialog) and refused to end the series of API calls; until the next "
+            "tool call it updates its window less often"}}
+
+
 def _run_locked(operation, response_format: ResponseFormat, load_automation: bool = True,
                 timeout_seconds: float = DEFAULT_LOCK_TIMEOUT_SECONDS, desktop_guard: bool = False):
     """
@@ -4989,12 +4995,14 @@ def _run_locked(operation, response_format: ResponseFormat, load_automation: boo
                 identity = _runtime_identity.assert_current()
             try:
                 payload = operation()
+            except Exception as exc:
+                if series_left := call_series.finish():
+                    exc.cleanup_report = {**(getattr(exc, "cleanup_report", None) or {}), **_series_left_note(series_left)}
+                raise
             finally:
                 series_left = call_series.finish()
             if series_left and isinstance(payload, dict):
-                payload.setdefault("command_in_progress_left", {"process_ids": series_left, "note":
-                    "SOLIDWORKS was busy (an open menu or dialog) and refused to end the series of API calls; until the "
-                    "next tool call it updates its window less often"})
+                payload.update(_series_left_note(series_left))
             if (load_automation or desktop_guard) and isinstance(payload, dict):
                 payload.setdefault('runtime_identity', identity)
             if load_automation and _selected_process_id is not None and isinstance(payload, dict):
@@ -5541,6 +5549,7 @@ def _cam_application_target(params):
         return _cam_target(params)
     from scripts.sw_cam_installation import discover_cam_installations
     from scripts.sw_cam import select_registration
+    from scripts.sw_call_series import pause as pause_series
     if _selected_process_id is None or _selected_process_id != params.process_id:
         raise ValueError("Connect to the exact explicit SOLIDWORKS process before no-documents CAM access")
     inventory = discover_cam_installations()
@@ -5548,6 +5557,7 @@ def _cam_application_target(params):
         raise ValueError("CAM registration discovery has errors; inspect installation report first")
     registration = select_registration(inventory, params.addin_clsid)
     sw, _ = connect_solidworks(wait_seconds=1, process_id=params.process_id)
+    pause_series()
     year = int(str(get_com_member(sw, "RevisionNumber")).split(".")[0]) + 1992
     registered_year = re.search(r"SOLIDWORKS (20\d{2})", registration["registry_key"], re.IGNORECASE)
     if registered_year and int(registered_year[1]) != year:
