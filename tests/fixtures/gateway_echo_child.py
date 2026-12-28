@@ -58,7 +58,17 @@ def solidworks_connect(params: dict | None = None) -> str:
     if p.get("launch_new_instance") and p.get("version") in (2010, 2011, 2012):
         return _failed_launch(p)
     pid = p.get("process_id") or 4242
+    if os.path.exists("busy.flag"):  # in the workspace: SOLIDWORKS stands in a dialog and refuses COM calls
+        return json.dumps({"status": "error", "message": "call was rejected by callee"})
     return json.dumps({"status": "ok", "process_id": pid})
+
+
+@mcp.tool()
+def solidworks_recover() -> str:
+    """Like the real one: finds the windows of its process without COM and closes the dialog."""
+    if os.path.exists("busy.flag"):
+        os.remove("busy.flag")
+    return json.dumps({"status": "ok", "process_id": int(os.environ["SOLIDWORKS_MCP_PROCESS_ID"])})
 
 
 @mcp.tool()
@@ -81,6 +91,17 @@ def slow(seconds: float = 5.0) -> str:
     import time
     time.sleep(seconds)
     return json.dumps({"status": "ok", "slept": seconds})
+
+
+@mcp.tool()
+def add_line(seconds: float = 0.0) -> str:
+    """A call that changes something: running it twice shows."""
+    import time
+    with open("lines.txt", "a", encoding="utf-8") as handle:
+        handle.write("x\n")
+    time.sleep(seconds)
+    with open("lines.txt", encoding="utf-8") as handle:
+        return json.dumps({"status": "ok", "lines": len(handle.readlines())})
 
 
 @mcp.tool()

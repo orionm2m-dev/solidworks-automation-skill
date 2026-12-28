@@ -1,6 +1,7 @@
 """Shared HTTP gateway: clients by token, isolation, path and process guards, file exchange."""
 import asyncio
 import base64
+import contextlib
 import json
 import os
 import socket
@@ -703,6 +704,218 @@ def test_unknown_token_is_refused(running_gateway):
         except ConnectionError:
             time.sleep(0.5)
     assert status == 401
+
+
+class RawClient:
+    """MCP over plain HTTP: one connection per request, which a test can cut at any moment."""
+
+    def __init__(self, url, token):
+        import http.client
+        from urllib.parse import urlsplit
+        self.http, self.parts, self.session = http.client, urlsplit(url), None
+        self.headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json",
+                        "Accept": "application/json, text/event-stream"}
+        conn, response = self.post({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}})
+        self.headers["Mcp-Session-Id"] = response.getheader("Mcp-Session-Id")
+        self.capabilities = self.answer(conn, response)["result"]["capabilities"]
+        conn, response = self.post({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        conn.close()
+
+    def post(self, message, key=None):
+        conn = self.http.HTTPConnection(self.parts.hostname, self.parts.port, timeout=60)
+        conn.request("POST", self.parts.path, body=json.dumps(message),
+                     headers={**self.headers, **({"Idempotency-Key": key} if key else {})})
+        return conn, conn.getresponse()
+
+    @staticmethod
+    def answer(conn, response):
+        with contextlib.closing(conn):
+            for line in response:
+                if line.startswith(b"data:") and line[5:].strip():
+                    return json.loads(line[5:])
+
+    def start(self, ident, name, arguments=None, key=None):
+        return self.post({"jsonrpc": "2.0", "id": ident, "method": "tools/call",
+                          "params": {"name": name, "arguments": arguments or {}}}, key)
+
+    def call(self, ident, name, arguments=None, key=None):
+        message = self.answer(*self.start(ident, name, arguments, key))
+        assert message["id"] == ident
+        return json.loads(message["result"]["content"][0]["text"])
+
+
+def test_a_repeat_with_the_key_of_a_call_gets_its_answer_and_does_not_run_it_again(running_gateway):
+    _gw, url = running_gateway
+    client = RawClient(url, "tok-a")
+    assert client.capabilities["experimental"]["idempotentCalls"]["header"] == "Idempotency-Key"
+    conn, _response = client.start(1, "add_line", {"seconds": 2}, key="k1")
+    time.sleep(0.7)
+    conn.close()                                                         # the tunnel broke during the call
+    assert client.call(2, "add_line", {"seconds": 2}, key="k1")["lines"] == 1    # still running: the same call is awaited
+    assert client.call(3, "add_line", {"seconds": 2}, key="k1")["lines"] == 1    # finished: its answer
+    assert client.call(4, "add_line", key="k2")["lines"] == 2            # a key the gateway has not seen: an ordinary call
+    assert client.call(5, "add_line")["lines"] == 3                      # without a key nothing is remembered for a repeat
+    assert client.call(6, "add_line")["lines"] == 4
+    assert client.call(7, "add_line", {"seconds": 1}, key="k1")["error_code"] == "GATEWAY_CALL_KEY_REUSED"
+    assert RawClient(url, "tok-b").call(1, "add_line", {"seconds": 2}, key="k1")["lines"] == 1   # keys are per client
+
+
+def test_last_calls_are_shown_to_their_client(running_gateway):
+    _gw, url = running_gateway
+    client = RawClient(url, "tok-a")
+    client.call(1, "add_line")
+    conn, _response = client.start(2, "slow", {"seconds": 3})
+    time.sleep(0.7)
+    running = client.call(3, "node_status")["your_last_calls"]
+    assert [(c["tool"], c["outcome"]) for c in running] == [("add_line", "ok"), ("slow", "running")]
+    conn.close()
+    RawClient(url, "tok-a").call(1, "whoami")
+    after = client.call(4, "node_status")["your_last_calls"]
+    assert [(c["tool"], c["outcome"]) for c in after] == [("add_line", "ok"), ("slow", "ok"), ("whoami", "ok")]
+    assert after[1]["seconds"] >= 3
+    assert "your_last_calls" not in RawClient(url, "tok-b").call(1, "node_status")
+
+
+def test_cancelling_a_call_that_cannot_be_interrupted_leaves_the_session_alive(running_gateway, monkeypatch):
+    gw, url = running_gateway
+    tool = gw.gateway_tool
+    monkeypatch.setattr(gw, "gateway_tool", lambda *args: (time.sleep(1), tool(*args))[1])
+    client = RawClient(url, "tok-a")
+    long_call = client.start(1, "add_line", {"seconds": 3}, key="k1")
+    status, _response = client.start(2, "node_status")
+    client.post({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 2}})[0].close()
+    assert json.loads(client.answer(*long_call)["result"]["content"][0]["text"])["lines"] == 1
+    status.close()
+    assert client.call(3, "node_status")["your_last_calls"][0]["outcome"] == "ok"
+
+
+def test_restart_server_frees_a_client_from_a_call_of_a_lost_session(running_gateway):
+    _gw, url = running_gateway
+    lost = RawClient(url, "tok-a")
+    before = lost.call(1, "whoami")["child_pid"]
+    lost.start(2, "slow", {"seconds": 50}, key="k")[0].close()              # its bridge was killed: no DELETE
+    time.sleep(0.5)
+    client, started = RawClient(url, "tok-a"), time.monotonic()
+    waiting = client.start(9, "add_line")
+    time.sleep(0.3)
+    assert client.call(1, "restart_server")["server_ended"] is True
+    assert "was not sent" in client.answer(*waiting)["result"]["content"][0]["text"]
+    assert client.call(2, "whoami")["child_pid"] != before and time.monotonic() - started < 20
+    ended = [c for c in client.call(3, "node_status")["your_last_calls"] if c["tool"] == "slow"]
+    assert [c["outcome"] for c in ended] == ["error"] and "check the document" in ended[0]["message"]
+    assert RawClient(url, "tok-b").call(1, "restart_server")["server_ended"] is False    # only one's own server
+
+
+def test_a_new_server_knows_its_process_before_solidworks_answers_again(running_gateway):
+    gw, url = running_gateway
+    client = RawClient(url, "tok-a")
+    workspace = Path(client.call(1, "whoami")["workspace"])
+    gw.leases.claim(4242, "alice")
+    (workspace / "busy.flag").write_text("")                                # a dialog is open, a call hangs in it
+    client.call(2, "restart_server")
+    assert client.call(3, "whoami")["pid_env"] == "4242"                    # attached by COM or not, it is the client's process
+    assert client.call(4, "node_status")["your_server_rebound"]["ok"] is False
+    assert client.call(5, "solidworks_recover")["process_id"] == 4242       # not held up by another attempt to attach
+    client.call(6, "whoami")
+    assert client.call(7, "node_status")["your_server_rebound"] == {"process_id": 4242, "ok": True}    # tried again
+
+
+def test_listing_tools_ends_when_the_server_is_ended_meanwhile(running_gateway):
+    gw, url = running_gateway
+    client = RawClient(url, "tok-a")
+    gw.tools_cache = None
+    listing = client.post({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    client.call(2, "restart_server")
+    assert client.answer(*listing)["id"] == 1                               # an error or, from a new server, the list
+
+
+def test_an_mcp_session_outlives_the_longest_call(monkeypatch, tmp_path):
+    """The library ends a session without requests after half an hour, together with the call that still runs in it."""
+    from mcp.server import streamable_http_manager
+    seen = {}
+    monkeypatch.setattr(streamable_http_manager, "StreamableHTTPSessionManager", lambda **options: seen.update(options))
+    g.build_app(g.Gateway(g.GatewayConfig(clients=[], workspace_root=str(tmp_path), child_command="x", child_args=[])))
+    assert g.KEPT_KEYS_SECONDS - 3600 > seen["session_idle_timeout"] > 86400     # a known session never meets a forgotten key
+
+
+def test_a_running_call_stays_in_the_list_and_the_last_to_finish_is_the_last_to_leave():
+    async def main():
+        calls, go = g.Calls(), asyncio.Event()
+
+        async def slow():
+            await go.wait()
+            return g._json_result({"status": "error", "message": "no"})
+
+        async def quick():
+            return g._json_result({"status": "ok"})
+
+        task = asyncio.create_task(calls.run("alice", "slow", "render", {}, slow))
+        await asyncio.sleep(0)
+        for i in range(12):
+            await calls.run("alice", f"q{i}", "workspace_upload", {}, quick)
+        assert [c["outcome"] for c in calls.last("alice")] == ["running"] + ["ok"] * g.LAST_CALLS
+        go.set()
+        await task
+        assert [(c["tool"], c["outcome"]) for c in calls.last("alice")][0] == ("render", "error")
+        assert len(calls.last("alice")) == g.LAST_CALLS
+        again = await calls.run("alice", "slow", "render", {}, quick)     # many calls finished meanwhile: still there
+        assert g._json_object(again)["message"] == "no"
+
+    asyncio.run(main())
+
+
+def test_answers_are_kept_for_a_while_and_a_key_longer(monkeypatch):
+    calls, ran = g.Calls(), []
+
+    async def run():
+        ran.append(1)
+        return g._json_result({"status": "ok", "n": len(ran)})
+
+    async def main():
+        for i in range(3):
+            await calls.run("alice", f"k{i}", "add_line", {}, run)
+        assert g._json_object(await calls.run("alice", "k0", "add_line", {}, run))["n"] == 1
+        monkeypatch.setattr(g, "KEPT_ANSWERS_BYTES", 2 * calls.keyed["alice", "k0"].size() + 1)
+        calls.forget_old()
+        with pytest.raises(g.GuardError, match="GATEWAY_ANSWER_NOT_KEPT.*outcome: ok"):
+            await calls.run("alice", "k0", "add_line", {}, run)
+        monkeypatch.setattr(g, "KEPT_ANSWERS_BYTES", 1)
+        calls.forget_old()                                                # the newest answer is kept whatever its size
+        assert [r.result is None for r in calls.keyed.values()] == [True, True, False]
+        record = calls.keyed["alice", "k2"]
+        record.finished -= g.KEPT_ANSWERS_SECONDS + 1
+        calls.forget_old()
+        with pytest.raises(g.GuardError, match="GATEWAY_ANSWER_NOT_KEPT"):
+            await calls.run("alice", "k2", "add_line", {}, run)
+        record.result = g._json_result({})
+        record.finished -= g.KEPT_KEYS_SECONDS
+        calls.forget_old()
+        assert ("alice", "k2") not in calls.keyed and record.result is None
+
+    asyncio.run(main())
+    assert len(ran) == 3
+
+
+def test_a_cancelled_call_is_not_run_again_by_its_key():
+    calls, started = g.Calls(), []
+
+    async def main():
+        import anyio
+
+        async def run():
+            started.append(1)
+            await anyio.sleep(30)
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(calls.run, "alice", "k", "slow", {}, run)
+            await anyio.sleep(0.05)
+            tg.cancel_scope.cancel()
+        with pytest.raises(g.GuardError, match="GATEWAY_CALL_CUT_OFF"):
+            await calls.run("alice", "k", "slow", {}, run)
+
+    asyncio.run(main())
+    assert len(started) == 1 and calls.last("alice")[0]["outcome"] == "cut off"
 
 
 def _failing_launch(gw, name, wait=0, kind=2010):

@@ -11,6 +11,9 @@ and it enforces, before a call reaches the child:
 - absolute paths in arguments must lie in the client's workspace or its allowed roots;
 - a process_id owned by another client is refused;
 - new SolidWorks instances only by launch_mode="executable" with a startup receipt.
+
+A call whose connection was lost runs on (cancelling it or closing its MCP session ends it). A client that sent an Idempotency-Key header with it can send the same call
+with the same key again, in the same MCP session, and gets the answer of the first one: a key never runs twice.
 """
 from __future__ import annotations
 
@@ -19,6 +22,7 @@ import base64
 import contextlib
 import hashlib
 import hmac
+import itertools
 import json
 import math
 import ntpath
@@ -34,12 +38,20 @@ from pathlib import Path
 from typing import Any
 
 import anyio
+import anyio.lowlevel
 import anyio.to_thread
 from mcp import ClientSession, StdioServerParameters, types
 from mcp.client.stdio import stdio_client
 from mcp.server.lowlevel import Server
 
-GATEWAY_TOOLS = ("node_status", "close_failed_launch", "workspace_upload", "workspace_download", "workspace_list")
+READING_TOOLS = ("node_status", "workspace_list", "workspace_download")  # harmless to run again
+GATEWAY_TOOLS = ("node_status", "close_failed_launch", "restart_server", "workspace_upload", "workspace_download", "workspace_list")
+CALL_KEY_HEADER = "Idempotency-Key"
+KEPT_ANSWERS_SECONDS = 900.0  # so long the whole answer of a finished call can still be asked for by its key
+KEPT_ANSWERS_BYTES = 32 * 1024 * 1024  # per client; the newest answer is kept whatever its size
+LAST_CALLS = 5  # finished calls per client in node_status, besides the running ones
+SESSION_IDLE_SECONDS = 26 * 3600.0  # an MCP session that ends takes its running call along: longer than any tool may run
+KEPT_KEYS_SECONDS = SESSION_IDLE_SECONDS + 2 * 3600.0  # outlives the session of its call: a repeat never runs it again
 SERVER_START_SECONDS = 180.0  # a client server that has not answered initialize by then is given up
 PENDING_LAUNCH_SECONDS = 600.0  # how long a launch cut off from the gateway is still expected to start SOLIDWORKS
 STUCK_LAUNCH_MARGIN_SECONDS = 60.0  # past its wait_seconds, after which the client may end the process of a hung launch
@@ -777,6 +789,8 @@ class Child:
 
     async def ready(self) -> ClientSession:
         await self._ready.wait()
+        if self.session is None and self.error is None:
+            raise ServerStopped(f"the server process of client {self.client.name} was ended before this call reached it; call again")
         if self.session is None:
             raise RuntimeError(f"server process for client {self.client.name} did not start: {self.error}")
         return self.session
@@ -790,12 +804,18 @@ class Child:
 
     async def call(self, name: str, arguments: dict) -> types.CallToolResult:
         """@brief Forward one call; ends with ServerStopped when the server is stopped or dies meanwhile."""
+        return await self._ask(name, lambda session: session.call_tool(name, arguments))
+
+    async def list_tools(self) -> types.ListToolsResult:
+        return await self._ask("tools/list", lambda session: session.list_tools())
+
+    async def _ask(self, name: str, request):
         session = await self.ready()
         outcome: dict = {}
 
         async def forward(scope: anyio.CancelScope) -> None:
             try:
-                outcome["result"] = await session.call_tool(name, arguments)
+                outcome["result"] = await request(session)
             except Exception as exc:  # noqa: BLE001 - transport closed: the server process ended
                 outcome["error"] = exc
             scope.cancel()
@@ -813,11 +833,113 @@ class Child:
         detail = outcome.get("error")
         raise ServerStopped(f"the server process of this client ended during {name}"
                             + (f" ({type(detail).__name__}: {detail})" if detail else " (stopped by the gateway)")
-                            + "; call again: a new one starts and rebinds to your SOLIDWORKS")
+                            + "; SOLIDWORKS may still have finished it: check the document before you call it again. The next "
+                              "call starts a new server bound to your SOLIDWORKS")
 
 
 class ServerStopped(RuntimeError):
     pass
+
+
+_ENDED = itertools.count(1)
+
+
+@dataclass(eq=False)
+class CallRecord:
+    tool: str
+    digest: str
+    started: float = field(default_factory=time.time)
+    finished: float | None = None
+    ended: int = 0  # number of its end: the clock of Windows is too coarse to order quick calls
+    outcome: str = "running"
+    message: str = ""
+    result: types.CallToolResult | None = None
+    done: anyio.Event = field(default_factory=anyio.Event)
+
+    def finish(self, outcome: str, result: types.CallToolResult | None = None) -> None:
+        if result is not None:
+            data = _json_object(result)
+            outcome = str(data.get("status") or ("error" if result.isError else "ok"))
+            self.message = str(data.get("message") or "")[:300]
+        self.outcome, self.result, self.ended = outcome, result, next(_ENDED)
+        self.finished = time.time()  # last: node_status reads the record in a thread
+        self.done.set()
+
+    def size(self) -> int:
+        return sum(len(getattr(item, "text", None) or getattr(item, "data", None) or "") for item in self.result.content)
+
+
+class Calls:
+    """@brief The latest calls of every client: a call runs once per key, and its answer outlives its connection."""
+
+    def __init__(self) -> None:
+        self.keyed: dict[tuple[str, str], CallRecord] = {}
+        self.recent: dict[str, tuple[CallRecord, ...]] = {}  # replaced as a whole: node_status reads it in a thread
+
+    async def run(self, client: str, key: str | None, tool: str, arguments: dict | None, call) -> types.CallToolResult:
+        if tool in READING_TOOLS:
+            return await call()
+        digest = hashlib.sha256(json.dumps([tool, arguments], sort_keys=True).encode()).hexdigest() if key else ""
+        known = self.keyed.get((client, key)) if key else None
+        if known is not None:
+            return await self._answer_of(known, digest)
+        self.forget_old()
+        record = CallRecord(tool, digest)
+        if key:
+            self.keyed[client, key] = record
+        self.recent[client] = (*self._latest(client), record)
+        try:
+            result = await call()
+        except Exception as exc:
+            record.finish("error", _json_result({"status": "error", "error_code": "GATEWAY_CALL_FAILED",
+                                                 "message": f"{type(exc).__name__}: {exc}"}, is_error=True))
+            raise
+        except BaseException:  # cancelled by the client, or its session was closed
+            record.finish("cut off")
+            raise
+        record.finish("ok", result)
+        if not key:
+            record.result = None
+        return result
+
+    @staticmethod
+    async def _answer_of(record: CallRecord, digest: str) -> types.CallToolResult:
+        if record.digest != digest:
+            raise GuardError("GATEWAY_CALL_KEY_REUSED", "this Idempotency-Key belongs to another call; nothing was run")
+        await record.done.wait()
+        if record.result is not None:
+            return record.result
+        if record.outcome == "cut off":
+            raise GuardError("GATEWAY_CALL_CUT_OFF",
+                             f"{record.tool} was cancelled while it ran and is not run again; its server may have finished "
+                             "it: check the document before going on")
+        raise GuardError("GATEWAY_ANSWER_NOT_KEPT",
+                         f"{record.tool} ran at {_clock(record.started)} (outcome: {record.outcome}) and is not run again; "
+                         "its answer is no longer kept: check the document before going on")
+
+    def forget_old(self) -> None:
+        """@brief Drop old answers and keys; also called when nobody calls, so that no answer stays in memory for good."""
+        now, kept = time.time(), {}
+        finished = [(place, record) for place, record in self.keyed.items() if record.finished is not None]
+        for place, record in sorted(finished, key=lambda item: item[1].ended, reverse=True):
+            if record.result is not None:
+                before = kept.get(place[0], 0)
+                kept[place[0]] = before + record.size()
+                if now - record.finished > KEPT_ANSWERS_SECONDS or (before and kept[place[0]] > KEPT_ANSWERS_BYTES):
+                    record.result = None
+            if now - record.finished > KEPT_KEYS_SECONDS:
+                del self.keyed[place]
+
+    def _latest(self, client: str) -> list[CallRecord]:
+        """@brief The running calls and the last finished ones, by their start."""
+        records = [(record, record.ended) for record in self.recent.get(client, ())]
+        shown = sorted(ended for _record, ended in records if ended)[-LAST_CALLS:]
+        return [record for record, ended in records if not ended or ended in shown]
+
+    def last(self, client: str) -> list[dict]:
+        return [{"tool": r.tool, "started": _clock(r.started), "outcome": r.outcome,
+                 "seconds": round((r.finished or time.time()) - r.started, 1), **({"message": r.message} if r.message else {})}
+                for r in self._latest(client)]
 
 
 class Gateway:
@@ -827,6 +949,7 @@ class Gateway:
         os.makedirs(config.workspace_root, exist_ok=True)
         self.leases = Leases(os.path.join(config.workspace_root, "leases.json"))
         self.children: dict[str, Child] = {}
+        self.calls = Calls()
         self.tools_cache: list[types.Tool] | None = None
         self.launching: dict[str, dict] = {}  # client → {"started", "wait_seconds"} of a launch call in flight
         self._tg: anyio.abc.TaskGroup | None = None
@@ -900,6 +1023,14 @@ class Gateway:
         return StdioServerParameters(command=self.config.child_command, args=list(self.config.child_args),
                                      env=env, cwd=workspace)
 
+    def _new_child(self, client: ClientConfig) -> Child:
+        """@brief A server that knows the SOLIDWORKS process of its client from its start, before any COM call."""
+        child = Child(client, self._params(client))
+        child.bound_pid = self.leases.of_client(client.name)
+        if child.bound_pid is not None:
+            child.params.env["SOLIDWORKS_MCP_PROCESS_ID"] = str(child.bound_pid)
+        return child
+
     async def child(self, client: ClientConfig) -> Child:
         current = self.children.get(client.name)
         if current is not None and current.retire and not current.stopping:
@@ -907,11 +1038,25 @@ class Gateway:
             self._tg.start_soon(self._stop_when_idle, current)
             current = None
         if current is None or current.stopping:
-            current = Child(client, self._params(client))
+            current = self._new_child(client)
             self.children[client.name] = current
             assert self._tg is not None
             self._tg.start_soon(current.run)
         return current
+
+    def restart_server(self, client: str) -> dict:
+        """@brief End the server process of a client, whatever it is doing. SOLIDWORKS stays; the next call starts a new server."""
+        if self.leases.launch_of(client):  # one that only waits behind another call has not been sent yet
+            raise GuardError("GATEWAY_LAUNCH_IN_PROGRESS", "a launch of SOLIDWORKS is in progress; its server is not ended now. "
+                             "node_status shows the launch")
+        child = self.children.get(client)
+        if child is None or child.stopping:
+            return {"status": "ok", "server_ended": False, "message": "no server process was running; the next call starts one"}
+        child.stop()
+        return {"status": "ok", "server_ended": True,
+                "message": "the next call starts a new server bound to your SOLIDWORKS. If a call was running, SOLIDWORKS may still be "
+                           "busy with it: call solidworks_recover first (dismiss_dialogs=true closes its dialogs), then check the "
+                           "document"}
 
     async def _stop_when_idle(self, child: "Child") -> None:
         async with child.lock:
@@ -924,6 +1069,7 @@ class Gateway:
             except Exception as exc:  # noqa: BLE001 - an error here would end the task group every session runs in
                 log(f"interrupted launches not settled: {type(exc).__name__}: {exc}")
             await anyio.sleep(60)
+            self.calls.forget_old()
             now = time.monotonic()
             for name, child in list(self.children.items()):
                 if child.done.is_set():
@@ -936,9 +1082,8 @@ class Gateway:
     async def list_tools(self, client: ClientConfig) -> list[types.Tool]:
         if self.tools_cache is None:
             child = await self.child(client)
-            session = await child.ready()
             async with child.lock:
-                listed = await session.list_tools()
+                listed = await child.list_tools()
             self.tools_cache = [t for t in listed.tools if t.name not in GATEWAY_TOOLS]
         return [*self.tools_cache, *gateway_tool_definitions()]
 
@@ -952,6 +1097,8 @@ class Gateway:
         try:
             if client.name not in self.launching and self.leases.launch_of(client.name):
                 await anyio.to_thread.run_sync(self._settle_launch, client.name)
+            if name == "restart_server":
+                return _json_result(self.restart_server(client.name))
             if name in GATEWAY_TOOLS:  # file and process I/O: off the event loop
                 return _json_result(await anyio.to_thread.run_sync(self.gateway_tool, client, name, arguments))
             if name == "solidworks_run_draft" and not client.allow_drafts:
@@ -980,6 +1127,9 @@ class Gateway:
                     child = await self.child(client)
                     session = await child.ready()
                     async with child.lock:
+                        if child.stopping:
+                            raise ServerStopped(f"{name} was not sent: the server process of this client was ended while the "
+                                                "call waited; call it again")
                         if not child.rebind_checked:
                             await self._rebind(client, child, session, name)
                         if child.bound_pid is not None and self.leases.snapshot().get(child.bound_pid) != client.name:
@@ -997,9 +1147,11 @@ class Gateway:
                             self.leases.begin_launch(client.name, await self._identify(child))
                         child.last_used = time.monotonic()
                         sent = True
-                        result = await child.call(name, arguments)
+                        try:
+                            result = await child.call(name, arguments)
+                        finally:
+                            child.last_used = time.monotonic()  # also when cut off: the server may still be busy with it
                         answered = True
-                        child.last_used = time.monotonic()
                         self._note_attached(client.name, child, name, result)
                     if name == "solidworks_connect" and not result.isError:
                         pid = bound_pid_from_result(result)
@@ -1135,7 +1287,10 @@ class Gateway:
 
     async def _rebind(self, client: ClientConfig, child: Child, session: ClientSession, name: str) -> None:
         """@brief A new server process of a client that still owns a SOLIDWORKS process (gateway restart, idle stop)
-        attaches to it before the first call, so the client continues where it was."""
+        attaches to it before the first call, so the client continues where it was. An attempt that failed, for example
+        because SOLIDWORKS was busy, is repeated before the next call; solidworks_recover goes first: it needs no COM."""
+        if name == "solidworks_recover":
+            return
         child.rebind_checked = True
         pid = self.leases.of_client(client.name)
         if pid is None or name == "solidworks_connect":
@@ -1144,6 +1299,7 @@ class Gateway:
             result = await child.call("solidworks_connect", {"params": {"process_id": pid, "response_format": "json"}})
             ok = not result.isError and bound_pid_from_result(result) == pid
             child.rebind = {"process_id": pid, "ok": ok}
+            child.rebind_checked = ok
             if ok:
                 child.bound_pid = pid
                 self.leases.claim(pid, client.name)  # attached: no longer a failed launch
@@ -1163,6 +1319,7 @@ class Gateway:
                     "your_process_id": self.leases.of_client(client.name),
                     **_failed_launch_note(self.leases.failed_launch_of(client.name)),
                     **({"launch_in_progress": flight} if (flight := self._launch_in_progress(client.name)) else {}),
+                    **({"your_last_calls": last} if (last := self.calls.last(client.name)) else {}),
                     **({"leases_not_saved": self.leases.save_error} if self.leases.save_error else {}),
                     "your_server_rebound": getattr(self.children.get(client.name), "rebind", None),
                     "solidworks_processes": _private_processes(processes),
@@ -1298,6 +1455,10 @@ def _json_result(payload: dict, is_error: bool = False) -> types.CallToolResult:
                                 isError=is_error)
 
 
+def _clock(moment: float) -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(moment))
+
+
 def _number(value: Any, default: float) -> float:
     return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else default
 
@@ -1362,11 +1523,13 @@ def _annotate(result: types.CallToolResult, node: str, client: str, extra: dict 
 
 def gateway_tool_definitions() -> list[types.Tool]:
     return [
-        types.Tool(name="node_status", description="This SOLIDWORKS node: host, release, your workspace, your process, and the SOLIDWORKS processes on the node with their owners and reserved memory (restart_advised: end it and start a new one after the current model). Read-only.",
+        types.Tool(name="node_status", description="This SOLIDWORKS node: host, release, your workspace, your process, and the SOLIDWORKS processes on the node with their owners and reserved memory (restart_advised: end it and start a new one after the current model). your_last_calls: how your latest calls ended, e.g. after a lost connection. Read-only.",
                    inputSchema={"type": "object", "properties": {}, "additionalProperties": False}),
         types.Tool(name="close_failed_launch", description="End the SOLIDWORKS process of your own solidworks_connect launch that started but could not be attached to (SW_EXECUTABLE_LAUNCH_UNCERTAIN); node_status shows it as your_failed_launch. Also ends a launch that hangs long past its wait_seconds (launch_in_progress). Refused for any other process and while a document is open in it.",
                    inputSchema={"type": "object", "properties": {"process_id": {"type": "integer", "minimum": 1}},
                                 "required": ["process_id"], "additionalProperties": False}),
+        types.Tool(name="restart_server", description="End your SOLIDWORKS server process on this node when a call hangs and your other calls wait behind it, also a call left by an earlier session (your_last_calls in node_status: running). The hanging call ends with an error; your SOLIDWORKS and its documents stay open, the next call starts a new server bound to it.",
+                   inputSchema={"type": "object", "properties": {}, "additionalProperties": False}),
         types.Tool(name="workspace_upload", description="Write a file (base64) into your workspace on the node; returns its absolute path for other tools. At most 2 MiB per call: send larger files in parts (offset = bytes sent so far, complete=false until the last part, sha256 of the whole file with the last part).",
                    inputSchema={"type": "object", "properties": {"name": {"type": "string", "description": "Relative path inside the workspace."},
                                 "content_base64": {"type": "string"}, "overwrite": {"type": "boolean", "default": False},
@@ -1386,13 +1549,22 @@ def gateway_tool_definitions() -> list[types.Tool]:
 
 # ---------------------------------------------------------------- server wiring
 
+class GatewayServer(Server):
+    def create_initialization_options(self, notification_options=None, experimental_capabilities=None):
+        return super().create_initialization_options(notification_options, {
+            **(experimental_capabilities or {}),
+            "idempotentCalls": {"header": CALL_KEY_HEADER, "keptSeconds": KEPT_ANSWERS_SECONDS}})
+
+
 def build_server(gateway: Gateway) -> Server:
-    server = Server("solidworks-gateway")
+    server = GatewayServer("solidworks-gateway")
+
+    def _header(name: str) -> str | None:
+        headers = getattr(server.request_context.request, "headers", None)
+        return headers.get(name) if headers is not None else None
 
     def _client() -> ClientConfig:
-        request = server.request_context.request
-        headers = getattr(request, "headers", None)
-        client = gateway.client_for(headers.get("authorization") if headers is not None else None)
+        client = gateway.client_for(_header("authorization"))
         if client is None:
             raise PermissionError("unknown client token")
         return client
@@ -1403,7 +1575,15 @@ def build_server(gateway: Gateway) -> Server:
 
     @server.call_tool(validate_input=False)
     async def _call_tool(name: str, arguments: dict) -> types.CallToolResult:
-        return await gateway.call_tool(_client(), name, arguments)
+        client = _client()
+        try:
+            return await gateway.calls.run(client.name, _header(CALL_KEY_HEADER), name, arguments,
+                                           lambda: gateway.call_tool(client, name, arguments))
+        except GuardError as exc:
+            return _json_result({"status": "error", "error_code": exc.code, "message": str(exc)}, is_error=True)
+        finally:
+            # A call cancelled while it could not be interrupted ends here: its answer would end the whole MCP session.
+            await anyio.lowlevel.checkpoint()
 
     return server
 
@@ -1430,7 +1610,8 @@ def build_app(gateway: Gateway):
     from starlette.routing import Mount
     from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 
-    manager = StreamableHTTPSessionManager(app=build_server(gateway), stateless=False)
+    manager = StreamableHTTPSessionManager(app=build_server(gateway), stateless=False,
+                                           session_idle_timeout=SESSION_IDLE_SECONDS)
 
     @contextlib.asynccontextmanager
     async def lifespan(_app):
