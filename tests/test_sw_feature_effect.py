@@ -1,4 +1,4 @@
-"""Изменил ли элемент деталь: число тел, грани и объём до и после (без SolidWorks)."""
+"""Изменил ли элемент деталь: число тел, объём и площадь до и после (без SolidWorks)."""
 import json
 import sys
 from contextlib import contextmanager
@@ -19,31 +19,45 @@ def _member(obj, name, *args):
 
 
 class Body:
+    """Чтение имени — через сырой IDispatch, как в коде; площадь берётся условно по числу граней."""
+
     def __init__(self, name, faces, volume_mm3):
-        self.Name, self.faces, self.volume = name, faces, volume_mm3 * 1e-9
+        self.Name, self.area, self.volume = name, faces * 1e-4, volume_mm3 * 1e-9
 
-    def GetFaceCount(self):
-        return self.faces
+    def GetIDsOfNames(self, name):
+        assert name == "Name"
+        return 7
 
-    def GetMassProperties(self, _density):
-        return (0.0, 0.0, 0.0, self.volume, 0.0, self.volume, 0, 0, 0, 0, 0, 0)
+    def Invoke(self, dispid, _lcid, _flags, _want):
+        assert dispid == 7
+        return self.Name
 
 
 class Feature:
     def __init__(self, faces, name="Boss2"):
         self.Name, self.faces = name, faces
 
-    def GetFaces(self):
-        return [object()] * self.faces or None  # у элемента без граней SolidWorks отдаёт пустое значение
+    def GetFaceCount(self):
+        return self.faces
 
 
 class Model:
     def __init__(self, *bodies):
         self.bodies = list(bodies)
+        self._oleobj_ = self
 
-    def GetBodies2(self, kind, visible_only):
-        assert (kind, visible_only) == (0, False)
+    def GetIDsOfNames(self, name):
+        assert name == "GetBodies2"
+        return 5
+
+    def Invoke(self, dispid, _lcid, _flags, _want, kind, visible_only):
+        assert (dispid, kind, visible_only) == (5, 0, False)
         return tuple(self.bodies) or None
+
+    def GetMassProperties(self):
+        if self.bodies:
+            return (0.0, 0.0, 0.0, sum(body.volume for body in self.bodies), sum(body.area for body in self.bodies)) + (0.0,) * 7
+        return None                                     # пустая деталь
 
 
 @pytest.fixture(autouse=True)
@@ -76,7 +90,7 @@ CASES = {
                           {"solid_bodies": {"before": 2, "after": 1}}),
     "вырез разделил тело": ([("A", 6, 12000.0)], [("C2", 6, 3918.116), ("C1", 6, 3918.116)], 2, False,
                             {"solid_bodies": {"before": 1, "after": 2}}),
-    "придумано: граней у элемента нет, но грань тела исчезла": ([("A", 4, 23561.945)], [("B", 3, 23561.945)], 0, True, {}),
+    "придумано: граней у элемента нет, но площадь изменилась": ([("A", 4, 23561.945)], [("B", 3, 23561.945)], 0, True, {}),
     "придумано: вырез без граней ничего не снял": ([("A", 6, 12000.0)], [("A", 6, 12000.0)], 0, False, {"material_changed": False}),
 }
 
@@ -99,12 +113,12 @@ def test_small_real_change_without_own_faces_is_not_called_unchanged():
 
 def test_unreadable_bodies_give_no_verdict():
     class Broken(Model):
-        def GetBodies2(self, *_args):
+        def Invoke(self, *_args):
             raise RuntimeError("busy")
 
     assert solid_state(Broken()) is None
     assert feature_effect(Model(Body("A", 3, 1.0)), Feature(0), None) == ({}, None)
-    assert feature_effect(Broken(), Feature(0), {"names": ["A"], "size": (3, 1e-9)}) == ({}, None)
+    assert feature_effect(Broken(), Feature(0), {"names": ["A"], "size": (1e-9, 3e-4)}) == ({}, None)
 
 
 class Named(Feature):
