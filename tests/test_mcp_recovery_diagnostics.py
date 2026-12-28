@@ -161,3 +161,32 @@ def test_responsive_session_only_allows_continuation_without_selected_pid_dialog
     assert result["status"] == "responsive" and result["may_continue"]
     assert result["probe"]["blocking_dialogs"] == []
     assert_readonly(recovery.windows)
+
+
+NOTICE_RU = ("Не удалось создать файл журнала. Авто-восстановление не будет работать. "
+             "Возможно, другая сессия SOLIDWORKS запущена на этом компьютере.")
+NOTICE_EN = "Journal file could not be created. Auto-recover would not function."
+
+
+def _dialog(text, *buttons):
+    return {"handle": 7, "title": "SOLIDWORKS Design", "class": "#32770",
+            "texts": [{"class": "Button", "text": b} for b in buttons] + [{"class": "Static", "text": text}]}
+
+
+@pytest.mark.parametrize("text", [NOTICE_RU, NOTICE_EN])
+def test_the_notice_of_a_second_session_does_not_block(recovery, monkeypatch, text):
+    notice = _dialog(text, "OK")
+    monkeypatch.setattr(server, "_enumerate_solidworks_windows", lambda pid: (None, [notice], None))
+    result = json.loads(server.solidworks_recover())
+    assert result["status"] == "responsive" and result["may_continue"]
+    assert result["probe"]["blocking_dialogs"] == [] and result["probe"]["harmless_dialogs"] == [notice]
+    assert_readonly(recovery.windows)
+
+
+@pytest.mark.parametrize("dialogs", [
+    [_dialog(NOTICE_RU, "Yes", "No")], [_dialog("Save changes to the journal file?", "OK")],
+    [_dialog(NOTICE_RU, "OK"), _dialog("Rebuild errors", "OK")]])
+def test_any_other_message_still_blocks(recovery, monkeypatch, dialogs):
+    monkeypatch.setattr(server, "_enumerate_solidworks_windows", lambda pid: (None, dialogs, None))
+    result = json.loads(server.solidworks_recover())
+    assert result["status"] == "blocked" and result["probe"]["blocking_dialogs"] == dialogs[-1:]

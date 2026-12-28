@@ -6923,6 +6923,17 @@ def _enumerate_solidworks_windows(process_id=None):
     return main_window, dialogs, None
 
 
+# A second SOLIDWORKS on the same PC shows this message when it starts. Modeling and rendering work while it is open.
+_SECOND_SESSION_NOTICE = (("journal file", "auto-recover"), ("файл журнала", "авто-восстановление"))
+
+
+def _only_a_notice(dialog: Dict[str, Any]) -> bool:
+    """The message about the journal file of a second session: known text and a single button."""
+    texts = dialog.get("texts", [])
+    said = " ".join(t["text"] for t in texts if t["class"] != "Button").lower()
+    return sum(t["class"] == "Button" for t in texts) == 1 and any(all(w in said for w in words) for words in _SECOND_SESSION_NOTICE)
+
+
 class SolidWorksCamSaveErrorObservationInput(BaseInput):
     process_id: int = Field(gt=0, le=4294967295, strict=True)
     expected_creation_time: float = Field(gt=0, strict=True, allow_inf_nan=False)
@@ -6978,7 +6989,11 @@ def solidworks_recover(params: SolidWorksRecoverInput = SolidWorksRecoverInput()
             raise ValueError("Connect to an explicit process before dismissing SOLIDWORKS dialogs")
         main_window, dialogs, window_error = _enumerate_solidworks_windows(target_pid)
         probe["main_window"] = main_window
-        probe["blocking_dialogs"] = dialogs
+        notices = [d for d in dialogs if _only_a_notice(d)]
+        blocking = [d for d in dialogs if not _only_a_notice(d)]
+        probe["blocking_dialogs"] = blocking
+        if notices:
+            probe["harmless_dialogs"] = notices  # dismiss_dialogs closes them too
         if window_error:
             probe["window_probe_error"] = window_error
 
@@ -7026,7 +7041,7 @@ def solidworks_recover(params: SolidWorksRecoverInput = SolidWorksRecoverInput()
         probe["com_status"] = com_status
         probe["com_detail"] = com_detail
 
-        blocked = bool(dialogs and not dismissed)
+        blocked = bool(blocking and not dismissed)
         if blocked:
             next_step = "已发现未处理的模态提示；COM 能响应不表示可继续建模。先审查提示，不自动关闭。"
         elif com_status == "responsive":
