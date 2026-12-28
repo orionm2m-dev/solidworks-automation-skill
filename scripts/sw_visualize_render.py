@@ -25,8 +25,13 @@ IMAGE_SUFFIXES = {"jpeg": (".jpeg", ".jpg"), "bmp": (".bmp",), "tiff": (".tiff",
 
 # Without an active camera the add-in fits the whole model: it takes the orientation of the SOLIDWORKS view, not its zoom
 # or pan. With an active SOLIDWORKS camera it renders through that camera. On SOLIDWORKS 2026 only the camera's position
-# and target can be set; aspect ratio (11:8.5), perspective and field of view (chosen by SOLIDWORKS from the view, 12-27
-# deg high in tests, so it is read from the camera) ignore writes. A zoom box is therefore framed by the camera distance, rendered in the camera's aspect and cropped to the requested pixels.
+# and target can be set; aspect ratio (11:8.5), perspective and field of view ignore writes. SOLIDWORKS takes the field of
+# view from the view in which the camera is inserted: 27 deg high without perspective, otherwise tan(fov / 2) goes as
+# 1 / Scale2, and the scale after a zoom to fit depends on the window. The scale is therefore set for the wanted angle
+# before the camera is inserted. A zoom box is framed by the camera distance, rendered in the camera's aspect and cropped
+# to the requested pixels.
+ZOOM_FOV_DEG = 16.0
+FOV_TOLERANCE_DEG = 0.001
 MAX_RENDER_PX = 8000
 CAMERA_INSIDE_WARNING = ("the camera needed for this zoom box lies inside the model's bounding box: parts of the model may "
                          "be behind the camera or block the view; use a larger box or another direction")
@@ -206,7 +211,19 @@ class TemporaryCamera:
         self.before = set(_camera_features(model, call))
         self.camera = None
 
-    def insert(self):
+    def insert(self, fov_deg):
+        """Insert the camera with the wanted vertical field of view; the view must be in perspective. Returns the angle
+        it really has (radians) and its aspect."""
+        fov, aspect = self._insert()
+        if abs(math.degrees(fov) - fov_deg) > FOV_TOLERANCE_DEG and 0 < fov < math.pi:
+            view = self.model.ActiveView
+            scale = float(view.Scale2) * math.tan(fov / 2) / math.tan(math.radians(fov_deg) / 2)
+            self.remove()
+            view.Scale2 = scale
+            fov, aspect = self._insert()
+        return fov, aspect
+
+    def _insert(self):
         self.camera = self.call(self.model.Extension, "InsertCamera")
         if self.camera is None:
             raise renderer_error("VISUALIZE_CAMERA_FAILED", "InsertCamera returned nothing",
@@ -609,7 +626,7 @@ def _render(sw, model, *, process_id, expected_document_path, output_dir, job_na
             width=1200, height=1200, frame_count=200, image_format="png",
             include_alpha=False, denoiser=False, yaw_deg=20.0, pitch_deg=12.0,
             zoom_box_mm=None, perspective=True, hide_reference_types=True, timeout_seconds=1200, clock=None,
-            render_thread="main"):
+            render_thread="main", fov_deg=None):
     """阻塞渲染一帧并恢复视图状态；返回含耗时与输出文件的报告。"""
     from scripts.sw_cam_feature_sketch import _call_method as call, _double_array
     from scripts.sw_cam_thread import _file_hash
@@ -622,6 +639,12 @@ def _render(sw, model, *, process_id, expected_document_path, output_dir, job_na
     if not absolute_document_path(expected_document_path) or not Path(expected_document_path).is_file():
         raise ValueError("Exact existing saved document required")
     job_dir, box = validate_render_request(output_dir, job_name, width, height, frame_count, image_format, zoom_box_mm)
+    if fov_deg is None:
+        fov_deg = ZOOM_FOV_DEG
+    elif box is None:
+        raise ValueError("fov_deg needs zoom_box_mm: without it the Visualize add-in chooses the camera itself")
+    if type(fov_deg) not in (int, float) or not 5 <= fov_deg <= 90:
+        raise ValueError("fov_deg must be within 5..90")
     if box is not None and abs(pitch_deg) > 89:
         raise ValueError("zoom_box_mm needs pitch_deg within -89..89: the camera has no up direction beyond that")
     if box is not None:
@@ -690,11 +713,12 @@ def _render(sw, model, *, process_id, expected_document_path, output_dir, job_na
             call(model, "ClearSelection2", True)
             if saved["camera"] is not None:
                 call(view, "SetCameraByName", "")  # before turning the view, which would move the user's camera
+                saved["perspective"] = bool(call(view, "HasPerspective"))  # until now it answered for the camera
             if hide_reference_types:
                 call(extension, "SetUserPreferenceToggle", TOGGLE_HIDE_ALL_TYPES, 0, True)
-            if perspective and not saved["perspective"]:
+            if (perspective or box is not None) and not saved["perspective"]:  # the temporary camera takes its angle from it
                 call(view, "AddPerspective")
-            elif not perspective and saved["perspective"]:
+            elif not perspective and box is None and saved["perspective"]:
                 call(view, "RemovePerspective")
             utility = call(sw, "GetMathUtility")
             transform = call(utility, "CreateTransform", _double_array(rotation))
@@ -704,7 +728,10 @@ def _render(sw, model, *, process_id, expected_document_path, output_dir, job_na
             call(model, "ViewZoomtofit2")  # the add-in frames the whole model itself
             if box is not None:
                 camera = TemporaryCamera(sw, model, call, _double_array)
-                fov, aspect = camera.insert()
+                fov, aspect = camera.insert(fov_deg)
+                if abs(math.degrees(fov) - fov_deg) > FOV_TOLERANCE_DEG:
+                    report.setdefault("warnings", []).append(
+                        f"SOLIDWORKS gave the camera a field of view of {math.degrees(fov):.3f} deg instead of {fov_deg}")
                 frame = camera_frame(box, rotation, width, height, fov, aspect)
                 render_px = frame["render_px"]
                 if max(render_px) > MAX_RENDER_PX:
