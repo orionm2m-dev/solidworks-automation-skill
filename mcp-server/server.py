@@ -7252,7 +7252,7 @@ class SolidWorksRunDraftInput(ActiveDocumentInput):
     """A draft tool: Python run(ctx) executed against the bound SOLIDWORKS when no tool fits yet."""
 
     purpose: str = Field(..., min_length=10, max_length=600,
-                         description="Which tool is missing and what it should do. Recorded as a request to turn this draft into a regular tool.")
+                         description="Which tool is missing and what it should do, 10 to 600 characters. Recorded as a request to turn this draft into a regular tool.")
     code: Optional[str] = Field(default=None, max_length=65536,
                                 description="Python source that defines run(ctx) and returns a JSON-serialisable dict.")
     draft_path: Optional[str] = Field(default=None, description="Absolute path of a .py draft, instead of code.")

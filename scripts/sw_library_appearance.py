@@ -52,10 +52,6 @@ def resolve_library_file(root, name: str) -> Path:
                      + ("Close names: " + "; ".join(close[:10]) if close else f"The library has {len(known)} files."))
 
 
-def _same_file(a, b) -> bool:
-    return ntpath.normcase(ntpath.normpath(str(a))) == ntpath.normcase(ntpath.normpath(str(b)))
-
-
 def _add(extension, path, entities, byref):
     material = call(extension, "CreateRenderMaterial", str(path))
     if material is None:
@@ -73,14 +69,31 @@ def _colour(material) -> tuple:
     return rgb & 255, rgb >> 8 & 255, rgb >> 16 & 255
 
 
-def _added(extension, path, color):
-    """The appearance just added, read back: same file and, when recoloured, the asked colour (recolouring gives the
-    appearance new ids, so ids do not identify it)."""
-    same = [m for m in call(extension, "GetRenderMaterials") or [] if _same_file(m.FileName, path)]
-    if color is not None:
-        wanted = [round(255 * c) for c in rgb01(color)]
-        same = [m for m in same if all(abs(x - y) <= 2 for x, y in zip(_colour(m), wanted))]
-    return same[-1] if same else None
+def _same_object(a, b) -> bool:
+    """Two COM pointers to one SOLIDWORKS object (wrappers differ from call to call)."""
+    return getattr(a, "_oleobj_", a) == getattr(b, "_oleobj_", b)
+
+
+def _is_asked(material, path, color) -> bool:
+    """SOLIDWORKS joins equal appearances into one record and may keep the path of the copy used before, so only the
+    file name is compared; the name of a recoloured copy tells its source and colour."""
+    if ntpath.basename(str(material.FileName)).lower() != ntpath.basename(str(path)).lower():
+        return False
+    wanted = [round(255 * c) for c in rgb01(color)] if color is not None else _colour(material)
+    return all(abs(x - y) <= 2 for x, y in zip(_colour(material), wanted))
+
+
+def _on_target(extension, target, path, color):
+    """(appearance record that holds the target, what is wrong with it or None). The records that look as asked come
+    first: reading the targets of a record takes time when there are many."""
+    records = list(call(extension, "GetRenderMaterials") or [])
+    asked = [material for material in records if _is_asked(material, path, color)]
+    for material in asked + [m for m in records if not any(m is a for a in asked)]:
+        if any(_same_object(entity, target) for entity in call(material, "GetEntities") or []):
+            if any(material is a for a in asked):
+                return material, None
+            return material, "the target has another appearance: %s, #%02X%02X%02X" % (material.FileName, *_colour(material))
+    return None, "SOLIDWORKS shows no appearance on the target"
 
 
 def _own_appearance(face) -> bool:
@@ -133,8 +146,10 @@ def _apply(model, path, kind, target, color, byref):
     extension = model.Extension
     _add(extension, path, entities, byref)
     call(model, "SetSaveFlag")  # SOLIDWORKS does not count it as a change: closing would drop it silently
-    material = _added(extension, path, color)
-    result = {"ok": material is not None, "face_appearances_replaced": len(entities) - 1}
+    material, error = _on_target(extension, target, path, color)
+    result = {"ok": error is None, "face_appearances_replaced": len(entities) - 1}
+    if error is not None:
+        result["error"] = error
     if material is not None:
         result["readback"] = {"file": str(material.FileName), "color": "#%02X%02X%02X" % _colour(material),
                               "bump_texture": str(material.BumpTextureFilename or "")}

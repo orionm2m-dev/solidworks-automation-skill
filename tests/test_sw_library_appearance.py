@@ -62,6 +62,7 @@ class Extension:
         rgb = [round(255 * float(x)) for x in self.text.split(b'"col1"')[1].split()[:3]]
         material = SimpleNamespace(FileName=path, PrimaryColor=rgb[0] | rgb[1] << 8 | rgb[2] << 16, BumpTextureFilename="bump.dds", entities=[])
         material.AddEntity = lambda e: material.entities.append(e) or setattr(e, "material", material) or True
+        material.GetEntities = lambda: material.entities
         return material
 
     def AddDisplayStateSpecificRenderMaterial(self, material, option, names, one, two):
@@ -110,12 +111,74 @@ def test_file_without_a_main_colour_changes_nothing(tmp_path):
     assert model.Extension.materials == []
 
 
-def test_readback_is_not_taken_from_another_use_of_the_same_file():
+class Joining(Extension):
+    """SOLIDWORKS 2026: equal appearances are one record, which may keep the path of the copy used before."""
+
+    def AddDisplayStateSpecificRenderMaterial(self, material, option, names, one, two):
+        for old in self.materials:
+            old.entities[:] = [e for e in old.entities if e not in material.entities]
+        self.materials = [m for m in self.materials if m.entities]
+        for old in self.materials:
+            if Path(old.FileName).name == Path(material.FileName).name and old.PrimaryColor == material.PrimaryColor:
+                old.entities.extend(material.entities)
+                return True
+        return super().AddDisplayStateSpecificRenderMaterial(material, option, names, one, two)
+
+
+def _repeat(tmp_path, *steps, extension=None):
+    path = tmp_path / "pw.p2m"
+    path.write_bytes(P2M)
+    model = SimpleNamespace(Extension=extension or Joining(), SetSaveFlag=lambda: None)
+    return [a.apply_library_appearance(model, path, kind, target, color, byref=lambda: SimpleNamespace(value=0))
+            for kind, target, color in steps], model
+
+
+@pytest.mark.parametrize("kind", ["feature", "component"])
+def test_the_same_appearance_on_several_targets_is_found_on_each(tmp_path, kind):
+    targets = [Entity(), Entity(), Entity()]
+    results, model = _repeat(tmp_path, *((kind, target, "#2961DB") for target in targets))
+    assert [r["ok"] for r in results] == [True, True, True]
+    assert len(model.Extension.materials) == 1 and model.Extension.materials[0].entities == targets
+    assert {r["readback"]["color"] for r in results} == {"#2961DB"}
+
+
+def test_a_new_colour_on_one_target_leaves_the_others(tmp_path):
+    first, second = Entity(), Entity()
+    results, model = _repeat(tmp_path, ("feature", first, "#2961DB"), ("feature", second, "#2961DB"),
+                             ("feature", first, "#C81E14"), ("feature", second, None))
+    assert [(r["ok"], r["readback"]["color"]) for r in results] == [
+        (True, "#2961DB"), (True, "#2961DB"), (True, "#C81E14"), (True, "#1C1C1C")]
+    assert [m.entities for m in model.Extension.materials] == [[first], [second]]
+
+
+def test_the_record_may_name_the_library_of_another_installation(tmp_path):
+    target = Entity()
     extension = Extension()
-    extension.materials = [SimpleNamespace(FileName="C:\\lib\\PW.p2m", PrimaryColor=0x141EC8),
-                           SimpleNamespace(FileName="C:\\lib\\pw.p2m", PrimaryColor=0x1C1C1C)]
-    assert a._added(extension, "C:\\lib\\pw.p2m", "#C81E14").PrimaryColor == 0x141EC8
-    assert a._added(extension, "C:\\lib\\pw.p2m", "#00FF00") is None
+    extension.materials = [SimpleNamespace(FileName="D:\\SW\\pw.p2m", PrimaryColor=0x1C1C1C, GetEntities=lambda: [None, target])]
+    material, error = a._on_target(extension, target, tmp_path / "PW.p2m", None)
+    assert material is extension.materials[0] and error is None
+
+
+def test_records_that_look_as_asked_are_read_first():
+    target, read = Entity(), []
+    row = lambda name, colour, *held: SimpleNamespace(FileName=name, PrimaryColor=colour, GetEntities=lambda: read.append(name) or held)
+    extension = Extension()
+    extension.materials = [row("a.p2m", 0, target), row("b_010203.p2m", 0x030201, target)]  # two display states
+    assert a._on_target(extension, target, "x\\b_010203.p2m", "#010203") == (extension.materials[1], None)
+    assert read == ["b_010203.p2m"]
+
+
+def test_an_appearance_that_did_not_reach_the_target_is_an_error(tmp_path):
+    class Deaf(Joining):
+        def AddDisplayStateSpecificRenderMaterial(self, material, *rest):
+            return True
+
+    extension, target = Joining(), Entity()
+    _repeat(tmp_path, ("feature", target, "#2961DB"), extension=extension)
+    extension.__class__ = Deaf
+    (other, bare), _ = _repeat(tmp_path, ("feature", target, "#C81E14"), ("feature", Entity(), "#2961DB"), extension=extension)
+    assert not other["ok"] and "another appearance" in other["error"] and "#2961DB" in other["error"]
+    assert not bare["ok"] and "no appearance" in bare["error"] and "readback" not in bare
 
 
 def test_tool_input_needs_a_colour_or_an_appearance():
@@ -258,7 +321,7 @@ def test_library_appearance_marks_the_document_once_it_is_added(monkeypatch, tmp
     path.write_bytes(P2M)
     monkeypatch.setattr(a, "resolve_library_file", lambda root, name: path)
     if added:  # it is in the document, only reading it back fails
-        monkeypatch.setattr(a, "_added", lambda *args: (_ for _ in ()).throw(RuntimeError("busy")))
+        monkeypatch.setattr(a, "_on_target", lambda *args: (_ for _ in ()).throw(RuntimeError("busy")))
     else:
         tool.model.Extension.AddDisplayStateSpecificRenderMaterial = lambda *args: False
     answer = tool(library_appearance="wood/x.p2m", color="#C81E14")
