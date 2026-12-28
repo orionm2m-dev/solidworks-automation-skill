@@ -36,12 +36,15 @@ def _size(model, names):
 
 
 def solid_state(model):
-    """@brief 建立特征之前的实体状态；读不到时返回 None，此后不作任何判断。"""
+    """@brief 建立特征之前的实体状态；读不到时返回 None，此后不作任何判断。只读不到体积时 size 为 None：仍报告实体的变化。"""
     try:
         names = _names(model)
-        return {"names": names, "size": _size(model, names)}
     except Exception:
         return None
+    try:
+        return {"names": names, "size": _size(model, names)}
+    except Exception:
+        return {"names": names, "size": None}
 
 
 def feature_effect(model, feature, before, joins=True, separable=False):
@@ -63,7 +66,7 @@ def feature_effect(model, feature, before, joins=True, separable=False):
         gone = [name for name in before["names"] if name not in names]
         if joins and len(gone) > 1 and len([name for name in names if name not in before["names"]]) == 1:
             fields["merged_bodies"] = gone
-        if fields or int(get_com_member(feature, "GetFaceCount") or 0):
+        if fields or before["size"] is None or int(get_com_member(feature, "GetFaceCount") or 0):
             return fields, None
         size = _size(model, names)
     except Exception:

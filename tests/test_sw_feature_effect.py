@@ -127,8 +127,12 @@ def test_bodies_without_mass_properties_give_no_verdict():
             return None
 
     model = Unmeasured(Body("A", 3, 1.0))
-    assert solid_state(model) is None
+    state = solid_state(model)
+    assert state == {"names": ["A"], "size": None}
+    assert feature_effect(model, Feature(0), state) == ({}, None)
     assert feature_effect(model, Feature(0), {"names": ["A"], "size": (0.0, 0.0)}) == ({}, None)
+    joined = feature_effect(Unmeasured(Body("C", 3, 2.0)), Feature(2), solid_state(Unmeasured(Body("A", 3, 1.0), Body("B", 3, 1.0))))
+    assert joined == ({"solid_bodies": {"before": 2, "after": 1}, "merged_bodies": ["A", "B"]}, None)
     assert solid_state(Unmeasured()) == {"names": [], "size": (0.0, 0.0)}
 
 
