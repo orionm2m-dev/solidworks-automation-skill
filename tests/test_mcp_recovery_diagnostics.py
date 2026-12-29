@@ -190,3 +190,74 @@ def test_any_other_message_still_blocks(recovery, monkeypatch, dialogs):
     monkeypatch.setattr(server, "_enumerate_solidworks_windows", lambda pid: (None, dialogs, None))
     result = json.loads(server.solidworks_recover())
     assert result["status"] == "blocked" and result["probe"]["blocking_dialogs"] == dialogs[-1:]
+
+
+@pytest.mark.parametrize("com_result", ["locked", "error"])
+def test_the_notice_counts_as_a_prompt_when_com_does_not_answer(recovery, monkeypatch, com_result):
+    notice = _dialog(NOTICE_RU, "OK")
+    monkeypatch.setattr(server, "_enumerate_solidworks_windows", lambda pid: (None, [notice], None))
+    if com_result == "locked":
+        recovery.lock.acquire.return_value = False
+    else:
+        recovery.connect.side_effect = RuntimeError("Call was rejected by callee")
+    result = json.loads(server.solidworks_recover())
+    assert result["status"] == "blocked" and result["probe"]["blocking_dialogs"] == [notice]
+    assert "harmless_dialogs" not in result["probe"]
+
+
+@pytest.mark.parametrize("dialog, error", [
+    (_dialog(NOTICE_RU, "OK"), "enumeration failed"), ({**_dialog(NOTICE_RU, "OK"), "text_error": "error"}, None)])
+def test_the_notice_is_not_harmless_when_the_windows_were_not_read_to_the_end(recovery, monkeypatch, dialog, error):
+    monkeypatch.setattr(server, "_enumerate_solidworks_windows", lambda pid: (None, [dialog], error))
+    result = json.loads(server.solidworks_recover())
+    assert result["status"] == "blocked" and not result["may_continue"]
+
+
+@pytest.fixture
+def closing(recovery, monkeypatch):
+    """Dialogs of the process by handle; the ones in `obeys` disappear on WM_CLOSE. Time does not really pass."""
+    state = SimpleNamespace(open={}, obeys=set(), looks=0, fails_at=None, now=0.0)
+
+    def look(pid):
+        state.looks += 1
+        failed = state.fails_at is not None and state.looks >= state.fails_at
+        return None, [] if failed else list(state.open.values()), "enumeration failed" if failed else None
+
+    def post(handle, message, _w, _l):
+        assert message == 16
+        if handle in state.obeys:
+            state.open.pop(handle)
+
+    monkeypatch.setattr(server, "_enumerate_solidworks_windows", look)
+    monkeypatch.setattr(server.time, "monotonic", lambda: state.now)
+    monkeypatch.setattr(server.time, "sleep", lambda seconds: setattr(state, "now", state.now + seconds))
+    recovery.windows.gui.PostMessage = Mock(side_effect=post)
+    return state
+
+
+def _recover_closing():
+    return json.loads(server.solidworks_recover(server.SolidWorksRecoverInput(dismiss_dialogs=True)))
+
+
+def test_a_closed_prompt_frees_the_session(closing):
+    closing.open, closing.obeys = {5: {**_dialog("Rebuild errors", "OK"), "handle": 5}}, {5}
+    result = _recover_closing()
+    assert result["status"] == "responsive" and result["may_continue"]
+    assert result["probe"]["dismissed_dialogs"] == ["SOLIDWORKS Design"] and result["probe"]["blocking_dialogs"] == []
+    assert "Rebuild errors" in result["probe"]["dismissed_texts"][0]
+
+
+def test_a_question_that_ignores_closing_still_blocks_when_the_notice_was_closed(closing):
+    question = {**_dialog("Save changes to X.SLDPRT?", "Yes", "No"), "handle": 6}
+    closing.open, closing.obeys = {5: {**_dialog(NOTICE_RU, "OK"), "handle": 5}, 6: question}, {5}
+    result = _recover_closing()
+    assert result["status"] == "blocked" and not result["may_continue"]
+    assert result["probe"]["blocking_dialogs"] == [question] and len(result["probe"]["dismissed_dialogs"]) == 1
+    assert 3.0 <= closing.now < 4.0
+
+
+def test_nothing_is_called_closed_when_the_second_look_fails(closing):
+    closing.open, closing.obeys, closing.fails_at = {5: {**_dialog("Rebuild errors", "OK"), "handle": 5}}, {5}, 2
+    result = _recover_closing()
+    assert result["status"] == "blocked" and result["probe"]["dismissed_dialogs"] == []
+    assert result["probe"]["window_probe_error"] == "enumeration failed"

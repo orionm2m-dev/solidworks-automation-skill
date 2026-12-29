@@ -6934,6 +6934,8 @@ _SECOND_SESSION_NOTICE = (("journal file", "auto-recover"), ("файл журн�
 
 def _only_a_notice(dialog: Dict[str, Any]) -> bool:
     """The message about the journal file of a second session: known text and a single button."""
+    if dialog.get("text_error"):
+        return False
     texts = dialog.get("texts", [])
     said = " ".join(t["text"] for t in texts if t["class"] != "Button").lower()
     return sum(t["class"] == "Button" for t in texts) == 1 and any(all(w in said for w in words) for words in _SECOND_SESSION_NOTICE)
@@ -6993,16 +6995,7 @@ def solidworks_recover(params: SolidWorksRecoverInput = SolidWorksRecoverInput()
         if params.dismiss_dialogs and target_pid is None:
             raise ValueError("Connect to an explicit process before dismissing SOLIDWORKS dialogs")
         main_window, dialogs, window_error = _enumerate_solidworks_windows(target_pid)
-        probe["main_window"] = main_window
-        notices = [d for d in dialogs if _only_a_notice(d)]
-        blocking = [d for d in dialogs if not _only_a_notice(d)]
-        probe["blocking_dialogs"] = blocking
-        if notices:
-            probe["harmless_dialogs"] = notices  # dismiss_dialogs closes them too
-        if window_error:
-            probe["window_probe_error"] = window_error
-
-        dismissed = []
+        closing = {}
         if params.dismiss_dialogs and dialogs:
             try:
                 import win32con  # type: ignore
@@ -7015,10 +7008,27 @@ def solidworks_recover(params: SolidWorksRecoverInput = SolidWorksRecoverInput()
                         # WM_CLOSE 等价于点击标题栏关闭；不自动按"确定"，
                         # 以免在模板/覆盖确认框上做出用户未授权的选择。
                         win32gui.PostMessage(dialog["handle"], win32con.WM_CLOSE, 0, 0)
-                        dismissed.append(dialog["title"])
+                        closing[dialog["handle"]] = dialog
                     except Exception as exc:
                         probe["dismiss_error"] = f"{dialog['title']}: {exc}"
-        probe["dismissed_dialogs"] = dismissed
+        if closing:
+            # WM_CLOSE is only posted, and a Yes/No question ignores it: look again at what is really open.
+            deadline = time.monotonic() + 3.0
+            while True:
+                main_window, dialogs, window_error = _enumerate_solidworks_windows(target_pid)
+                if window_error or not closing.keys() & {d["handle"] for d in dialogs} or time.monotonic() >= deadline:
+                    break
+                time.sleep(0.1)
+        still_open = {d["handle"] for d in dialogs}
+        # After a failed look nothing is known to be closed.
+        closed = [] if window_error else [d for handle, d in closing.items() if handle not in still_open]
+        if window_error:
+            dialogs = dialogs + [d for handle, d in closing.items() if handle not in still_open]
+            probe["window_probe_error"] = window_error
+        probe["main_window"] = main_window
+        probe["dismissed_dialogs"] = [d["title"] for d in closed]
+        if closed:
+            probe["dismissed_texts"] = [[t["text"] for t in d.get("texts", [])] for d in closed]
 
         # 探测 COM 是否恢复响应。
         com_status = "not_checked"
@@ -7046,7 +7056,13 @@ def solidworks_recover(params: SolidWorksRecoverInput = SolidWorksRecoverInput()
         probe["com_status"] = com_status
         probe["com_detail"] = com_detail
 
-        blocked = bool(blocking and not dismissed)
+        # The notice is harmless only when the list of windows is complete and SOLIDWORKS answers.
+        notices = [d for d in dialogs if _only_a_notice(d)] if com_status == "responsive" and not window_error else []
+        blocking = [d for d in dialogs if d not in notices]
+        probe["blocking_dialogs"] = blocking
+        if notices:
+            probe["harmless_dialogs"] = notices  # dismiss_dialogs closes them too
+        blocked = bool(blocking)
         if blocked:
             next_step = "已发现未处理的模态提示；COM 能响应不表示可继续建模。先审查提示，不自动关闭。"
         elif com_status == "responsive":
