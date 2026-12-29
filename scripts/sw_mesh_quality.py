@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import struct
+from collections import Counter
 from contextlib import contextmanager
 
 PREF_SHADED_DEVIATION = 32     # swUserPreferenceDoubleValue_e.swImageQualityShadedDeviation (metres)
@@ -96,7 +97,9 @@ def temporary_mesh_quality(model, deviation_mm: float | None = None):
 
 
 def glb_mesh_summary(path: str) -> dict:
-    """Triangles, vertices, meshes and primitives of a .glb (from accessor counts; no buffer decoding)."""
+    """Triangles, vertices, meshes and primitives of a .glb (from accessor counts; no buffer decoding).
+
+    Triangles and vertices are those of the model as shown: a mesh that several nodes refer to counts once per node."""
     with open(path, "rb") as handle:
         header = handle.read(12)
         if len(header) < 12 or header[:4] != b"glTF":
@@ -111,17 +114,18 @@ def glb_mesh_summary(path: str) -> dict:
 def gltf_mesh_summary(gltf: dict) -> dict:
     accessors = gltf.get("accessors", [])
     triangles = vertices = primitives = 0
-    for mesh in gltf.get("meshes", []):
+    used = Counter(node["mesh"] for node in gltf.get("nodes", []) if "mesh" in node)
+    for index, mesh in enumerate(gltf.get("meshes", [])):
+        times = max(used[index], 1)
         for primitive in mesh.get("primitives", []):
             primitives += 1
             if primitive.get("mode", 4) != 4:  # only TRIANGLES count as triangles
                 continue
             position = primitive.get("attributes", {}).get("POSITION")
             count = accessors[position]["count"] if position is not None else 0
-            vertices += count
+            vertices += count * times
             if "indices" in primitive:
-                triangles += accessors[primitive["indices"]]["count"] // 3
-            else:
-                triangles += count // 3
+                count = accessors[primitive["indices"]]["count"]
+            triangles += count // 3 * times
     return {"triangles": triangles, "vertices": vertices, "meshes": len(gltf.get("meshes", [])),
             "primitives": primitives, "nodes": len(gltf.get("nodes", []))}
