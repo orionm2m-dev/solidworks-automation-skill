@@ -206,6 +206,70 @@ def test_textured_copies_share_the_picture_the_material_and_the_mesh(tmp_path):
     assert len(gltf["images"]) == len(gltf["textures"]) == 2 and len(gltf["samplers"]) == 1
 
 
+def corners(path):
+    """What every node draws: position, normal and the like of each corner of each triangle, in order."""
+    gltf, binary = share.read_glb(path)
+
+    def column(number):
+        accessor = gltf["accessors"][number]
+        view = gltf["bufferViews"][accessor["bufferView"]]
+        size = {5123: 2, 5125: 4, 5126: 4}[accessor["componentType"]] * {"SCALAR": 1, "VEC2": 2, "VEC3": 3}[accessor["type"]]
+        step, start = view.get("byteStride", size), view.get("byteOffset", 0) + accessor.get("byteOffset", 0)
+        return [binary[at:at + size] for at in range(start, start + step * accessor["count"], step)]
+
+    drawn = []
+    for node in gltf["nodes"]:
+        rows = []
+        for p in gltf["meshes"][node["mesh"]]["primitives"] if "mesh" in node else []:
+            order = [int.from_bytes(n, "little") for n in column(p["indices"])]
+            rows.append([gltf["materials"][p["material"]]] + [
+                (name, [column(p["attributes"][name])[n] for n in order]) for name in sorted(p["attributes"])])
+        drawn.append(({k: v for k, v in node.items() if k != "mesh"}, rows))
+    return drawn
+
+
+def test_compact_stores_equal_vertices_once_and_keeps_every_corner(tmp_path):
+    path = glb(tmp_path / "a.glb", [(A, RED), (B, BLUE), (A, RED)])
+    before, small = corners(path), str(tmp_path / "small.glb")
+    share.share_repeated_meshes(path, str(tmp_path / "plain.glb"))
+    result = share.share_repeated_meshes(path, small, compact=True)
+    assert result["bytes_after"] < (tmp_path / "plain.glb").stat().st_size and corners(small) == before
+    gltf, _binary = share.read_glb(small)
+    assert {a["count"] for a in gltf["accessors"] if a["type"] == "VEC3"} == {3}
+    assert {a["componentType"] for a in gltf["accessors"] if a["type"] == "SCALAR"} == {5123}
+    assert glb_mesh_summary(small)["triangles"] == glb_mesh_summary(path)["triangles"]
+
+
+def test_compact_keeps_vertices_apart_that_differ_in_a_normal_only(tmp_path):
+    path = glb(tmp_path / "a.glb", [(A, RED)])
+    gltf, binary = share.read_glb(path)
+    normals = b"".join(struct.pack("<3f", 0, 0, 1 if n < 30 else -1) for n in range(60))
+    gltf["bufferViews"].append({"buffer": 0, "byteOffset": len(binary), "byteLength": len(normals), "target": 34962})
+    gltf["accessors"].append({"bufferView": 2, "componentType": 5126, "type": "VEC3", "count": 60})
+    gltf["meshes"][0]["primitives"][0]["attributes"]["NORMAL"] = 2
+    gltf["buffers"][0]["byteLength"] += len(normals)
+    share.write_glb(path, gltf, binary + normals)
+    before = corners(path)
+    share.share_repeated_meshes(path, compact=True)
+    assert corners(path) == before and {a["count"] for a in share.read_glb(path)[0]["accessors"] if a["type"] == "VEC3"} == {6}
+
+
+def test_compact_keeps_four_byte_indices_for_many_vertices(tmp_path):
+    points = [(float(n), 0.0, 0.0) for n in range(65537)]
+    path = glb(tmp_path / "a.glb", [(points, RED), (points[:65535], RED)])
+    share.share_repeated_meshes(path, compact=True)
+    gltf, _binary = share.read_glb(path)
+    kinds = {a["count"]: a["componentType"] for a in gltf["accessors"] if a["type"] == "SCALAR"}
+    assert kinds == {65537: 5125, 65535: 5123}
+
+
+def test_compact_never_makes_the_file_larger(tmp_path):
+    points = [(float(n), 0.0, 0.0) for n in range(3)]
+    path, plain = glb(tmp_path / "a.glb", [(points, RED)]), str(tmp_path / "plain.glb")
+    share.share_repeated_meshes(path, plain)
+    assert share.share_repeated_meshes(path, compact=True)["bytes_after"] <= Path(plain).stat().st_size
+
+
 def export(tmp_path, monkeypatch, **options):
     path = tmp_path / "a.glb"
     monkeypatch.setattr(server, "_run_locked", lambda op, fmt, **kwargs: server._result(op(), fmt))
