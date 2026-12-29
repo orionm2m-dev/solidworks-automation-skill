@@ -7013,23 +7013,13 @@ def solidworks_recover(params: SolidWorksRecoverInput = SolidWorksRecoverInput()
                     except Exception as exc:
                         probe["dismiss_error"] = f"{dialog['title']}: {exc}"
         if closing:
-            # WM_CLOSE is only posted, and a Yes/No question ignores it: look again at what is really open.
+            # WM_CLOSE is only posted: give the dialogs time to go before asking SOLIDWORKS anything.
             deadline = time.monotonic() + 3.0
-            while True:
-                main_window, dialogs, window_error = _enumerate_solidworks_windows(target_pid)
-                if window_error or not closing.keys() & {d["handle"] for d in dialogs} or time.monotonic() >= deadline:
+            while time.monotonic() < deadline:
+                _main, now_open, failed = _enumerate_solidworks_windows(target_pid)
+                if failed or not closing.keys() & {d["handle"] for d in now_open}:
                     break
                 time.sleep(0.1)
-        still_open = {d["handle"] for d in dialogs}
-        # After a failed look nothing is known to be closed.
-        closed = [] if window_error else [d for handle, d in closing.items() if handle not in still_open]
-        if window_error:
-            dialogs = dialogs + [d for handle, d in closing.items() if handle not in still_open]
-            probe["window_probe_error"] = window_error
-        probe["main_window"] = main_window
-        probe["dismissed_dialogs"] = [d["title"] for d in closed]
-        if closed:
-            probe["dismissed_texts"] = [[t["text"] for t in d.get("texts", [])] for d in closed]
 
         # 探测 COM 是否恢复响应。
         com_status = "not_checked"
@@ -7057,6 +7047,17 @@ def solidworks_recover(params: SolidWorksRecoverInput = SolidWorksRecoverInput()
         probe["com_status"] = com_status
         probe["com_detail"] = com_detail
 
+        # Look at the end: a Yes/No question ignores WM_CLOSE, and closing one message may bring up the next.
+        main_window, now_open, window_error = _enumerate_solidworks_windows(target_pid)
+        still_open = {d["handle"] for d in now_open}
+        if window_error:  # nothing is known to be closed
+            now_open = now_open + [d for d in dialogs if d["handle"] not in still_open]
+            probe["window_probe_error"] = window_error
+        dialogs, closed = now_open, [] if window_error else [d for h, d in closing.items() if h not in still_open]
+        probe["main_window"] = main_window
+        probe["dismissed_dialogs"] = [d["title"] for d in closed]
+        if closed:
+            probe["dismissed_texts"] = [[t["text"] for t in d.get("texts", [])] for d in closed]
         # The notice is harmless only when the list of windows is complete and SOLIDWORKS answers.
         notices = [d for d in dialogs if _only_a_notice(d)] if com_status == "responsive" and not window_error else []
         blocking = [d for d in dialogs if d not in notices]
@@ -7066,6 +7067,8 @@ def solidworks_recover(params: SolidWorksRecoverInput = SolidWorksRecoverInput()
         blocked = bool(blocking)
         if blocked:
             next_step = "已发现未处理的模态提示；COM 能响应不表示可继续建模。先审查提示，不自动关闭。"
+        elif com_status == "responsive" and window_error:
+            next_step = "COM answers, but the windows could not be read, so an open question may be missed. Call solidworks_recover again."
         elif com_status == "responsive":
             next_step = "会话正常，可以继续调用建模工具。"
         elif com_status == "locked":
@@ -7078,7 +7081,7 @@ def solidworks_recover(params: SolidWorksRecoverInput = SolidWorksRecoverInput()
 
         return {
             "status": "blocked" if blocked else com_status,
-            "may_continue": com_status == "responsive" and not blocked,
+            "may_continue": com_status == "responsive" and not blocked and not window_error,
             "probe": probe,
             "next_step": next_step,
         }
