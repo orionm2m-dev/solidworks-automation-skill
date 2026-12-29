@@ -83,9 +83,9 @@ def test_a_copy_of_another_colour_keeps_its_colour_and_shares_the_vertices(tmp_p
 
 def test_nothing_repeated_leaves_the_file_untouched(tmp_path):
     path = glb(tmp_path / "a.glb", [(A, RED)])
-    data = Path(path).read_bytes()
-    result = share.share_repeated_meshes(path)
-    assert result["meshes_after"] == 1 and result["bytes_after"] == len(data) and Path(path).read_bytes() == data
+    with patch.object(share, "write_glb", side_effect=AssertionError("rewritten")):
+        result = share.share_repeated_meshes(path)
+    assert result["meshes_after"] == 1 and result["bytes_after"] == Path(path).stat().st_size
 
 
 def test_vertices_that_differ_in_the_last_bit_are_not_merged(tmp_path):
@@ -98,7 +98,11 @@ def test_vertices_that_differ_in_the_last_bit_are_not_merged(tmp_path):
 @pytest.mark.parametrize("change", [
     {"animations": [{}]}, {"skins": [{}]}, {"buffers": [{"byteLength": 4, "uri": "a.bin"}]}, {"buffers": []},
     {"accessors": [{"sparse": {}, "bufferView": 0}]}, {"accessors": [{"count": 1}]},
-    {"bufferViews": [{"extensions": {"EXT_meshopt_compression": {}}}]},
+    {"bufferViews": [{"byteLength": 4, "extensions": {"EXT_meshopt_compression": {}}}]},
+    {"bufferViews": []}, {"accessors": []}, {"meshes": []}, {"bufferViews": [{"byteOffset": 4, "byteLength": 10 ** 6}]},
+    {"nodes": [{"mesh": 0, "extensions": {"EXT_mesh_gpu_instancing": {"attributes": {"TRANSLATION": 3}}}}]},
+    {"materials": [{"extensions": {"MSFT_lod": {"ids": [1]}}}, {}]}, {"extensions": {"EXT_structural_metadata": {}}},
+    {"extensions": {"KHR_materials_variants": {"variants": []}}},
     {"meshes": [{"primitives": [{"attributes": {}, "extensions": {"KHR_draco_mesh_compression": {}}}]}]},
     {"meshes": [{"primitives": [{"attributes": {}, "targets": [{}]}]}]}])
 def test_files_it_cannot_rewrite_stay_as_they_are(tmp_path, change):
@@ -127,7 +131,79 @@ def test_a_failed_write_keeps_the_original(tmp_path):
     data = Path(path).read_bytes()
     with patch.object(share.os, "replace", side_effect=OSError("disk full")), pytest.raises(OSError):
         share.share_repeated_meshes(path)
-    assert Path(path).read_bytes() == data
+    assert Path(path).read_bytes() == data and [p.name for p in tmp_path.iterdir()] == ["a.glb"]
+
+
+def _chunk(data):
+    return data + struct.pack("<II", 8, 0x54584554) + b"metadata"
+
+
+@pytest.mark.parametrize("change", [lambda data: data[:-100], _chunk, lambda data: b"PK" + data[2:]])
+def test_a_cut_file_or_one_with_foreign_chunks_is_refused(tmp_path, change):
+    path = Path(glb(tmp_path / "a.glb", [(A, RED), (A, RED)]))
+    data = change(path.read_bytes())
+    path.write_bytes(data)
+    with pytest.raises(ValueError):
+        share.share_repeated_meshes(str(path))
+    path.write_bytes(data[:8] + struct.pack("<I", len(data)) + data[12:])  # a right length in the header does not help
+    with pytest.raises(ValueError):
+        share.share_repeated_meshes(str(path))
+    assert path.read_bytes()[12:] == data[12:]
+
+
+def test_names_of_accessors_do_not_matter_other_differences_keep_the_view_apart(tmp_path):
+    path = glb(tmp_path / "a.glb", [(A, RED), (A, RED), (A, RED)])
+    gltf, binary = share.read_glb(path)
+    for number, accessor in enumerate(gltf["accessors"]):
+        accessor["name"] = f"acc{number}"
+    gltf["accessors"][5]["max"] = [9, 9, 9]
+    share.write_glb(path, gltf, binary)
+    before = [[p[2] for p in parts] for _node, parts in seen(path)]
+    assert share.share_repeated_meshes(path)["meshes_after"] == 2
+    gltf, _binary = share.read_glb(path)
+    vertices = [a["bufferView"] for a in gltf["accessors"] if a["type"] == "VEC3"]
+    assert len(vertices) == 2 and len(set(vertices)) == 2  # no view without a byteStride carries two vertex accessors
+    assert [[p[2] for p in parts] for _node, parts in seen(path)] == before
+
+
+def test_equal_meshes_over_the_same_data_become_one_and_the_answer_matches_the_file(tmp_path):
+    path = glb(tmp_path / "a.glb", [(A, RED)])
+    gltf, binary = share.read_glb(path)
+    gltf["meshes"].append(gltf["meshes"][0])
+    gltf["nodes"].append({"name": "part-2", "mesh": 1})
+    share.write_glb(path, gltf, binary)
+    before = seen(path)
+    assert share.share_repeated_meshes(path)["meshes_after"] == 1 == glb_mesh_summary(path)["meshes"]
+    assert seen(path) == before
+
+
+def test_textured_copies_share_the_picture_the_material_and_the_mesh(tmp_path):
+    path = glb(tmp_path / "a.glb", [(A, RED), (A, RED), (A, RED)])
+    gltf, binary = share.read_glb(path)
+    pictures = [b"\x89PNG-one", b"\x89PNG-one", b"\x89PNG-two"]
+    gltf["images"], gltf["textures"], gltf["samplers"] = [], [], []
+    for number, picture in enumerate(pictures):
+        gltf["bufferViews"].append({"buffer": 0, "byteOffset": len(binary), "byteLength": len(picture)})
+        binary += picture + b"\0" * (-len(picture) % 4)
+        gltf["images"].append({"bufferView": len(gltf["bufferViews"]) - 1, "mimeType": "image/png"})
+        gltf["samplers"].append({"wrapS": 10497})
+        gltf["textures"].append({"source": number, "sampler": number})
+        gltf["materials"][number] = {"pbrMetallicRoughness": {"baseColorTexture": {"index": number}}, "extensions": {
+            "KHR_materials_clearcoat": {"clearcoatTexture": {"index": number}}}}
+    gltf["buffers"][0]["byteLength"] = len(binary)
+    share.write_glb(path, gltf, binary)
+    assert share.share_repeated_meshes(path)["meshes_after"] == 2
+    gltf, binary = share.read_glb(path)
+
+    def picture(node, find):
+        material = gltf["materials"][gltf["meshes"][node["mesh"]]["primitives"][0]["material"]]
+        view = gltf["bufferViews"][gltf["images"][gltf["textures"][find(material)["index"]]["source"]]["bufferView"]]
+        return binary[view["byteOffset"]:view["byteOffset"] + view["byteLength"]]
+
+    parts = [n for n in gltf["nodes"] if "mesh" in n]
+    assert [picture(n, lambda m: m["pbrMetallicRoughness"]["baseColorTexture"]) for n in parts] == pictures
+    assert [picture(n, lambda m: m["extensions"]["KHR_materials_clearcoat"]["clearcoatTexture"]) for n in parts] == pictures
+    assert len(gltf["images"]) == len(gltf["textures"]) == 2 and len(gltf["samplers"]) == 1
 
 
 def export(tmp_path, monkeypatch, **options):
@@ -155,6 +231,32 @@ def test_the_tool_keeps_the_export_when_sharing_fails(tmp_path, monkeypatch):
     assert result["status"] == "ok" and "disk full" in result["shared_meshes"]["error"] and glb_mesh_summary(str(path))["meshes"] == 3
 
 
-def test_other_formats_refuse_the_option():
-    params = server.SolidWorksExportInput(output_path="C:/a.gltf", export_format="gltf", share_repeated_meshes=True)
+def test_the_tool_does_not_deny_a_finished_sharing_when_the_file_cannot_be_read_again(tmp_path, monkeypatch):
+    from scripts import sw_mesh_quality
+
+    real, calls = sw_mesh_quality.glb_mesh_summary, []
+
+    def summary(path):
+        calls.append(path)
+        if len(calls) > 1:
+            raise PermissionError("sharing violation")
+        return real(path)
+
+    monkeypatch.setattr(sw_mesh_quality, "glb_mesh_summary", summary)
+    result, path = export(tmp_path, monkeypatch, share_repeated_meshes=True)
+    assert result["shared_meshes"]["meshes_after"] == 2 == real(str(path))["meshes"]
+    assert result["mesh"] is None and "sharing violation" in result["mesh_error"]
+
+
+def test_the_tool_says_when_an_unreadable_file_was_not_shared(tmp_path, monkeypatch):
+    from scripts import sw_mesh_quality
+
+    monkeypatch.setattr(sw_mesh_quality, "glb_mesh_summary", lambda path: (_ for _ in ()).throw(ValueError("no JSON chunk")))
+    result, _path = export(tmp_path, monkeypatch, share_repeated_meshes=True)
+    assert result["shared_meshes"]["error"].startswith("not done") and "no JSON" in result["mesh_error"]
+
+
+@pytest.mark.parametrize("path, kind", [("C:/a.gltf", "gltf"), ("C:/a.gltf", "glb"), ("C:/a.stl", "stl")])
+def test_other_formats_refuse_the_option(path, kind):
+    params = server.SolidWorksExportInput(output_path=path, export_format=kind, share_repeated_meshes=True)
     assert json.loads(server.solidworks_export_active(params))["error_code"] == "MESH_OPTIONS_GLB_ONLY"

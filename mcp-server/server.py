@@ -4163,7 +4163,8 @@ class SolidWorksExportInput(ActiveDocumentInput):
         default=False,
         description="glb only: store the mesh of a repeated part once and let the nodes of all its copies refer to it. "
                     "Nothing is lost and node names stay, an assembly of many equal parts becomes several times smaller. "
-                    "Copies then share one material too: recolouring it in a viewer recolours all of them.")
+                    "Equal materials are merged too: parts that look the same, copies or not, then share one material, and "
+                    "recolouring it in a viewer recolours all of them.")
     response_format: ResponseFormat = Field(default=ResponseFormat.JSON, description="Return format.")
 
 
@@ -8924,14 +8925,15 @@ def solidworks_export_active(params: SolidWorksExportInput) -> str:
 
     glb/gltf: the file carries the display tessellation; mesh_deviation_mm makes it finer for this export (round bodies
     otherwise keep each part's own image quality and may come out faceted); share_repeated_meshes stores equal parts
-    once; the result reports triangles and vertices of the written file, and an empty mesh is an error, never a silent
-    success."""
+    once; the result reports triangles and vertices of the model as shown (a shared mesh counts once per copy) and the
+    meshes stored in the file; an empty mesh is an error, never a silent success."""
 
     gltf = params.export_format in (ExportFormat.GLB, ExportFormat.GLTF)
     if not gltf and params.mesh_deviation_mm is not None:
         return _result({"status": "error", "error_code": "MESH_OPTIONS_GLTF_ONLY",
                         "message": "mesh_deviation_mm applies to glb/gltf exports only"}, params.response_format)
-    if params.share_repeated_meshes and params.export_format != ExportFormat.GLB:
+    if params.share_repeated_meshes and (params.export_format != ExportFormat.GLB
+                                         or not params.output_path.lower().rstrip().endswith(".glb")):
         return _result({"status": "error", "error_code": "MESH_OPTIONS_GLB_ONLY",
                         "message": "share_repeated_meshes applies to glb exports only"}, params.response_format)
 
@@ -8961,14 +8963,20 @@ def solidworks_export_active(params: SolidWorksExportInput) -> str:
                         result["exported_twice_after_empty_mesh"] = True
                 except (OSError, ValueError, KeyError) as exc:
                     result["mesh_error"] = str(exc)
-            if params.share_repeated_meshes and mesh and mesh["triangles"]:
+            if params.share_repeated_meshes and success and mesh is None:
+                result["shared_meshes"] = {"error": "not done: the written file could not be read"}
+            elif params.share_repeated_meshes and mesh and mesh["triangles"]:
                 from scripts.sw_gltf_share import share_repeated_meshes
 
                 try:
                     result["shared_meshes"] = share_repeated_meshes(output)
-                    mesh = written_mesh()
                 except Exception as exc:  # the file SOLIDWORKS wrote is replaced only by a complete new one
                     result["shared_meshes"] = {"error": f"{type(exc).__name__}: {exc}", "file": "left as SOLIDWORKS wrote it"}
+                else:
+                    try:
+                        mesh = written_mesh()
+                    except (OSError, ValueError, KeyError) as exc:
+                        mesh, result["mesh_error"] = None, str(exc)
             result.update(success=success, mesh=mesh, mesh_quality=mesh_quality, document=_model_summary(model))
             if not success:
                 result["status"] = "failed"
