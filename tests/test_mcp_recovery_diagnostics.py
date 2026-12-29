@@ -261,3 +261,26 @@ def test_nothing_is_called_closed_when_the_second_look_fails(closing):
     result = _recover_closing()
     assert result["status"] == "blocked" and result["probe"]["dismissed_dialogs"] == []
     assert result["probe"]["window_probe_error"] == "enumeration failed"
+
+
+@pytest.mark.parametrize("dismiss", [True, False])
+def test_a_question_that_opens_during_the_check_blocks(closing, recovery, dismiss):
+    question = {**_dialog("Save changes to X.SLDPRT?", "Yes", "No"), "handle": 6}
+    closing.open, closing.obeys = ({5: {**_dialog("Rebuild errors", "OK"), "handle": 5}} if dismiss else {}), {5}
+    answer = recovery.connect.return_value
+
+    def connect(**_kwargs):
+        closing.open[6] = question
+        return answer
+
+    recovery.connect.side_effect = connect
+    result = json.loads(server.solidworks_recover(server.SolidWorksRecoverInput(dismiss_dialogs=dismiss)))
+    assert result["status"] == "blocked" and not result["may_continue"]
+    assert result["probe"]["blocking_dialogs"] == [question] and len(result["probe"]["dismissed_dialogs"]) == dismiss
+
+
+@pytest.mark.parametrize("dismiss", [True, False])
+def test_unreadable_windows_do_not_allow_to_go_on(closing, dismiss):
+    closing.fails_at = 1
+    result = json.loads(server.solidworks_recover(server.SolidWorksRecoverInput(dismiss_dialogs=dismiss)))
+    assert not result["may_continue"] and result["probe"]["window_probe_error"] and "again" in result["next_step"]
